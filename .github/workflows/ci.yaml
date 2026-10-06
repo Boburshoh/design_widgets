@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      # The same targets as `make check` on your machine.
+      - name: Check formatting
+        run: make format
+
+      - name: Analyze the package and the example
+        run: make analyze
+
+      - name: Test
+        run: make test
+
+      - name: Validate the package for pub.dev
+        run: make publish-check

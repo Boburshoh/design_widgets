@@ -1,0 +1,28 @@
+name: design_widgets
+description: "Flutter widgets for design layers, with stacked fills, strokes and effects."
+version: 0.1.0
+homepage: https://github.com/Boburshoh/design_widgets
+repository: https://github.com/Boburshoh/design_widgets
+issue_tracker: https://github.com/Boburshoh/design_widgets/issues
+topics:
+  - widget
+  - design
+  - ui
+  - gradient
+  - figma
+screenshots:
+  - description: "A button, gradients and a progressive blur drawn with design_widgets."
+    path: screenshots/example.png
+
+environment:
+  sdk: ^3.13.4
+  flutter: ">=3.47.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
