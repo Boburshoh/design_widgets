@@ -3,14 +3,18 @@ import 'dart:ui' as ui;
 
 import 'package:design_widgets/design_widgets.dart';
 import 'package:design_widgets/rendering.dart';
-import 'package:flutter/material.dart';
+import 'package:design_widgets/src/paints.dart' show isOpaque;
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../support/pixels.dart';
 
 void main() {
   group('DesignRectangle', () {
     testWidgets('takes its explicit size', (tester) async {
-      await tester.pumpWidget(const Center(child: DesignRectangle(layout: ShapeLayout(width: 326, height: 157))));
+      await tester.pumpWidget(const Center(child: DesignRectangle(width: 326, height: 157)));
       expect(tester.getSize(find.byType(DesignRectangle)), const Size(326, 157));
     });
 
@@ -23,7 +27,8 @@ void main() {
       await tester.pumpWidget(
         const Center(
           child: DesignRectangle(
-            layout: ShapeLayout(width: 326, height: 157),
+            width: 326,
+            height: 157,
             appearance: ShapeAppearance(cornerRadius: .all(22)),
             fill: [
               .solid(HexColor(0xE7EEFF)),
@@ -31,10 +36,10 @@ void main() {
                 stops: [GradientStop(0, HexColor(0xFFFFFF)), GradientStop(100, HexColor(0x000000, opacity: 0))],
               ),
             ],
-            stroke: Stroke(fill: [.solid(HexColor(0x3B5BDB))], weight: 4, align: .outside),
+            stroke: Stroke.color(HexColor(0x3B5BDB), weight: 4, position: .outside),
             effects: [
-              DropShadow(position: Position(y: 2), blur: 5, color: HexColor(0x000000, opacity: 20)),
-              InnerShadow(blur: 9, spread: 2, color: HexColor(0x5C090A)),
+              DropShadow(y: 2, blur: 5, color: HexColor(0x000000, opacity: 20)),
+              InnerShadow(y: 0, blur: 9, spread: 2, color: HexColor(0x5C090A)),
             ],
           ),
         ),
@@ -42,29 +47,63 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    group('degenerate rectangles', () {
+      const Map<String, StrokeSettings> styles = <String, StrokeSettings>{
+        'solid': .basic(),
+        'dashed': .basic(style: .dashed(dash: 4, gap: 2)),
+        'custom dashes': .basic(style: .custom(<double>[1, 2, 3, 4])),
+        'wedge': .basic(widthProfile: .wedge),
+        'taper': .basic(widthProfile: .taper),
+        'quarter taper': .basic(widthProfile: .quarterTaper),
+        'eye': .basic(widthProfile: .eye),
+        'mirrored taper': .basic(widthProfile: .mirroredTaper),
+        'custom profile': .basic(widthProfile: StrokeWidthProfile(<StrokeWidthPoint>[StrokeWidthPoint(0.3, 0.7)])),
+      };
+
+      for (final Size size in const <Size>[Size.zero, Size(0, 10), Size(10, 0)]) {
+        for (final StrokePosition position in StrokePosition.values) {
+          testWidgets('${size.width} × ${size.height} paints and hit tests ${position.name} strokes', (tester) async {
+            for (final MapEntry<String, StrokeSettings> style in styles.entries) {
+              for (final StrokeSides? sides in const <StrokeSides?>[null, StrokeSides(top: 2, right: 4, left: 1)]) {
+                await tester.pumpWidget(
+                  Center(
+                    child: DesignRectangle(
+                      width: size.width,
+                      height: size.height,
+                      stroke: Stroke(
+                        fill: const <Fill>[.solid(HexColor(0x000000))],
+                        position: position,
+                        weight: 4,
+                        sides: sides,
+                        settings: style.value,
+                      ),
+                    ),
+                  ),
+                );
+                expect(tester.takeException(), isNull, reason: '${style.key}, sides: $sides');
+                final RenderBox render = tester.renderObject<RenderBox>(find.byType(DesignRectangle));
+                expect(render.hitTest(BoxHitTestResult(), position: Offset.zero), isFalse);
+              }
+            }
+          });
+        }
+      }
+    });
+
     testWidgets('smoothing paints a different shape than none', (tester) async {
       Future<ByteData> render(int smoothing) async {
-        const Key boundary = Key('boundary');
-        await tester.pumpWidget(
-          Center(
-            child: RepaintBoundary(
-              key: boundary,
-              child: DesignRectangle(
-                layout: const ShapeLayout(width: 120, height: 120),
-                appearance: ShapeAppearance(cornerRadius: const .all(30), cornerSmoothing: smoothing),
-                fill: const [.solid(HexColor(0x000000))],
-              ),
-            ),
+        final Pixels pixels = await captureWidget(
+          tester,
+          DesignRectangle(
+            width: 120,
+            height: 120,
+            appearance: ShapeAppearance(cornerRadius: const .all(30), cornerSmoothing: smoothing),
+            fill: const [.solid(HexColor(0x000000))],
           ),
+          alignment: Alignment.center,
+          premultiplied: true,
         );
-        final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-        late ByteData pixels;
-        await tester.runAsync(() async {
-          final ui.Image image = await render.toImage();
-          pixels = (await image.toByteData())!;
-          image.dispose();
-        });
-        return pixels;
+        return ByteData.sublistView(pixels.rgba);
       }
 
       final ByteData plain = await render(0);
@@ -78,63 +117,65 @@ void main() {
 
     testWidgets('effects are listed topmost first, like fills', (tester) async {
       Future<List<int>> overlap(List<ShapeEffect> effects) async {
-        const Key boundary = Key('boundary');
-        await tester.pumpWidget(
-          Center(
-            child: RepaintBoundary(
-              key: boundary,
-              child: Padding(
-                padding: const .all(20),
-                child: DesignRectangle(
-                  layout: const ShapeLayout(width: 40, height: 40),
-                  fill: const [.solid(HexColor(0xFFFFFF))],
-                  effects: effects,
-                ),
-              ),
-            ),
+        final Pixels pixels = await captureWidget(
+          tester,
+          Padding(
+            padding: const .all(20),
+            child: DesignRectangle(width: 40, height: 40, fill: const [.solid(HexColor(0xFFFFFF))], effects: effects),
           ),
+          alignment: Alignment.center,
+          premultiplied: true,
         );
-        final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-        late ByteData pixels;
-        await tester.runAsync(() async {
-          final ui.Image image = await render.toImage();
-          pixels = (await image.toByteData())!;
-          image.dispose();
-        });
         // Where both shadows fall, past the box: at (65, 65) of the 80-wide capture.
-        final int at = (65 * 80 + 65) * 4;
-        return pixels.buffer.asUint8List(at, 4);
+        return pixels.pixelAt(65, 65);
       }
 
-      const DropShadow red = DropShadow(position: Position(x: 10, y: 10), color: HexColor(0xFF0000));
-      const DropShadow blue = DropShadow(position: Position(x: 14, y: 14), color: HexColor(0x0000FF));
+      const DropShadow red = DropShadow(x: 10, y: 10, blur: 0, color: HexColor(0xFF0000));
+      const DropShadow blue = DropShadow(x: 14, y: 14, blur: 0, color: HexColor(0x0000FF));
       expect(await overlap(const <ShapeEffect>[red, blue]), <int>[255, 0, 0, 255]);
       expect(await overlap(const <ShapeEffect>[blue, red]), <int>[0, 0, 255, 255]);
     });
 
-    testWidgets('a stroke paints over inner shadows', (tester) async {
-      const Key boundary = Key('boundary');
-      await tester.pumpWidget(
-        const Center(
-          child: RepaintBoundary(
-            key: boundary,
+    testWidgets('a drop shadow shows through a see-through fill only when shown behind', (tester) async {
+      Future<List<int>> inside(bool showBehind) async {
+        final Pixels pixels = await captureWidget(
+          tester,
+          Padding(
+            padding: const .all(20),
             child: DesignRectangle(
-              layout: ShapeLayout(width: 100, height: 100),
-              fill: [.solid(HexColor(0xFFFFFF))],
-              stroke: Stroke(fill: [.solid(HexColor(0xFF0000))], weight: 10, align: .inside),
-              effects: [InnerShadow(spread: 30, color: HexColor(0x000000))],
+              width: 40,
+              height: 40,
+              fill: const [.solid(HexColor(0xFFFFFF, opacity: 50))],
+              effects: [DropShadow(x: 10, y: 10, blur: 0, color: const HexColor(0x000000), showBehind: showBehind)],
             ),
           ),
+          alignment: Alignment.center,
+          premultiplied: true,
+        );
+        // Inside the box where the shadow falls under it: (50, 50) of the 80-wide capture.
+        return pixels.pixelAt(50, 50);
+      }
+
+      // Knocked out: only the half-white fill, premultiplied.
+      expect(await inside(false), <int>[128, 128, 128, 128]);
+      // Behind: the black shadow under the half-white fill.
+      expect(await inside(true), <int>[128, 128, 128, 255]);
+    });
+
+    testWidgets('a stroke paints over inner shadows', (tester) async {
+      final Pixels pixels = await captureWidget(
+        tester,
+        const DesignRectangle(
+          width: 100,
+          height: 100,
+          fill: [.solid(HexColor(0xFFFFFF))],
+          stroke: Stroke.color(HexColor(0xFF0000), weight: 10, position: .inside),
+          effects: [InnerShadow(y: 0, blur: 0, spread: 30, color: HexColor(0x000000))],
         ),
+        alignment: Alignment.center,
+        premultiplied: true,
       );
-      final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-      late ByteData pixels;
-      await tester.runAsync(() async {
-        final ui.Image image = await render.toImage();
-        pixels = (await image.toByteData())!;
-        image.dispose();
-      });
-      List<int> at(int x, int y) => pixels.buffer.asUint8List((y * 100 + x) * 4, 4);
+      List<int> at(int x, int y) => pixels.pixelAt(x, y);
       expect(at(5, 50), <int>[255, 0, 0, 255], reason: 'the stroke, untouched by the shadow');
       expect(at(20, 50), <int>[0, 0, 0, 255], reason: 'the fill, under the shadow');
       expect(at(50, 50), <int>[255, 255, 255, 255], reason: 'the fill, past the shadow');
@@ -159,53 +200,31 @@ void main() {
       await pumpAt(300);
       expect(tester.getSize(find.byType(DesignRectangle)), const Size(300, 40));
 
-      final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-      late ByteData pixels;
-      late int imageWidth;
-      // toImage runs on the engine, so it needs real async, not fake time.
-      await tester.runAsync(() async {
-        final ui.Image image = await render.toImage();
-        imageWidth = image.width;
-        pixels = (await image.toByteData())!;
-        image.dispose();
-      });
-      int pixelAt(int x, int y) => pixels.getUint32((y * imageWidth + x) * 4);
+      final Pixels captured = await capturePixels(tester, find.byKey(boundary), premultiplied: true);
+      final ByteData pixels = ByteData.sublistView(captured.rgba);
+      int pixelAt(int x, int y) => pixels.getUint32((y * captured.width + x) * 4);
       expect(pixelAt(290, 20), pixelAt(10, 20), reason: 'right edge must be filled');
     });
 
     testWidgets('an opaque gradient stroke hides the fill edge, as a solid one does', (tester) async {
-      const Key boundary = Key('boundary');
-      Future<Uint8List> render(List<Fill> fill) async {
-        await tester.pumpWidget(
-          Center(
-            child: RepaintBoundary(
-              key: boundary,
-              child: DesignRectangle(
-                layout: const ShapeLayout(width: 100, height: 100),
-                appearance: const ShapeAppearance(cornerRadius: .all(20)),
-                fill: fill,
-                stroke: const Stroke(
-                  fill: [
-                    .linearGradient(
-                      stops: [GradientStop(0, HexColor(0x00FF00)), GradientStop(100, HexColor(0x00FF00))],
-                    ),
-                  ],
-                  weight: 4,
-                  align: .inside,
-                ),
-              ),
-            ),
+      Future<Uint8List> render(List<Fill> fill) async => (await captureWidget(
+        tester,
+        DesignRectangle(
+          width: 100,
+          height: 100,
+          appearance: const ShapeAppearance(cornerRadius: .all(20)),
+          fill: fill,
+          stroke: const Stroke(
+            fill: [
+              .linearGradient(stops: [GradientStop(0, HexColor(0x00FF00)), GradientStop(100, HexColor(0x00FF00))]),
+            ],
+            weight: 4,
+            position: .inside,
           ),
-        );
-        final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-        late Uint8List bytes;
-        await tester.runAsync(() async {
-          final ui.Image image = await render.toImage();
-          bytes = (await image.toByteData())!.buffer.asUint8List();
-          image.dispose();
-        });
-        return bytes;
-      }
+        ),
+        alignment: Alignment.center,
+        premultiplied: true,
+      )).rgba;
 
       final Uint8List withFill = await render(const [.solid(HexColor(0xFF0000))]);
       final Uint8List without = await render(const []);
@@ -221,27 +240,19 @@ void main() {
     });
 
     testWidgets('an inside stroke heavier than the radius keeps the outer corner round', (tester) async {
-      const Key boundary = Key('boundary');
-      await tester.pumpWidget(
-        const Center(
-          child: RepaintBoundary(
-            key: boundary,
-            child: DesignRectangle(
-              layout: ShapeLayout(width: 320, height: 200),
-              appearance: ShapeAppearance(cornerRadius: .all(24)),
-              fill: [.solid(HexColor(0xE7EEFF))],
-              stroke: Stroke(fill: [.solid(HexColor(0x3366CC))], weight: 60, align: .inside),
-            ),
-          ),
+      final Pixels captured = await captureWidget(
+        tester,
+        const DesignRectangle(
+          width: 320,
+          height: 200,
+          appearance: ShapeAppearance(cornerRadius: .all(24)),
+          fill: [.solid(HexColor(0xE7EEFF))],
+          stroke: Stroke.color(HexColor(0x3366CC), weight: 60, position: .inside),
         ),
+        alignment: Alignment.center,
+        premultiplied: true,
       );
-      final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-      late ByteData pixels;
-      await tester.runAsync(() async {
-        final ui.Image image = await render.toImage();
-        pixels = (await image.toByteData())!;
-        image.dispose();
-      });
+      final ByteData pixels = ByteData.sublistView(captured.rgba);
       int pixelAt(int x, int y) => pixels.getUint32((y * 320 + x) * 4);
       expect(pixelAt(1, 1), 0, reason: 'outside the round corner');
       expect(pixelAt(59, 59), 0x3366CCFF, reason: 'stroke, up to the square inner corner');
@@ -249,38 +260,56 @@ void main() {
     });
 
     testWidgets('an outside stroke keeps a sharp corner sharp', (tester) async {
-      const Key boundary = Key('boundary');
-      await tester.pumpWidget(
-        const Center(
-          child: RepaintBoundary(
-            key: boundary,
-            child: Padding(
-              padding: .all(16),
-              child: DesignRectangle(
-                layout: ShapeLayout(width: 320, height: 200),
-                fill: [.solid(HexColor(0xE7EEFF))],
-                stroke: Stroke(fill: [.solid(HexColor(0x3366CC))], weight: 16, align: .outside),
-              ),
-            ),
+      final Pixels captured = await captureWidget(
+        tester,
+        const Padding(
+          padding: .all(16),
+          child: DesignRectangle(
+            width: 320,
+            height: 200,
+            fill: [.solid(HexColor(0xE7EEFF))],
+            stroke: Stroke.color(HexColor(0x3366CC), weight: 16, position: .outside),
           ),
         ),
+        alignment: Alignment.center,
+        premultiplied: true,
       );
-      final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-      late ByteData pixels;
-      await tester.runAsync(() async {
-        final ui.Image image = await render.toImage();
-        pixels = (await image.toByteData())!;
-        image.dispose();
-      });
+      final ByteData pixels = ByteData.sublistView(captured.rgba);
       expect(pixels.getUint32(0), 0x3366CCFF, reason: 'the very corner is stroke');
     });
 
-    testWidgets('repaints when configuration changes', (tester) async {
-      Future<void> pump(HexColor color) => tester.pumpWidget(
-        Center(
-          child: DesignRectangle(layout: const ShapeLayout(width: 10, height: 10), fill: [.solid(color)]),
+    testWidgets('with no fill, a drop shadow is cast by the stroke as drawn, its dashes and all', (tester) async {
+      final Pixels captured = await captureWidget(
+        tester,
+        const Padding(
+          padding: .all(20),
+          child: DesignRectangle(
+            width: 100,
+            height: 60,
+            stroke: Stroke(
+              fill: [.solid(HexColor(0x000000))],
+              weight: 4,
+              position: .center,
+              settings: .basic(style: .dashed(dash: 8, gap: 8)),
+            ),
+            effects: [.dropShadow(x: 6, y: 6, blur: 0, color: HexColor(0x000000, opacity: 50))],
+          ),
         ),
+        alignment: Alignment.center,
+        premultiplied: true,
       );
+      final ByteData pixels = ByteData.sublistView(captured.rgba);
+      final int width = captured.width;
+      // The right side takes 4 periods of 15, a dash centred on each corner; the shadow moves them 6 down and right.
+      int alphaAt(int x, int y) => pixels.getUint8(((20 + y) * width + 20 + x) * 4 + 3);
+      expect(alphaAt(106, 21), 128, reason: 'a dash of the right side, moved');
+      expect(alphaAt(106, 28), 0, reason: 'a gap of the right side, moved');
+      expect(alphaAt(50, 50), 0, reason: 'within the shape, where a fill would be');
+    });
+
+    testWidgets('repaints when configuration changes', (tester) async {
+      Future<void> pump(HexColor color) =>
+          tester.pumpWidget(Center(child: DesignRectangle(width: 10, height: 10, fill: [.solid(color)])));
       await pump(const HexColor(0xFF0000));
       final RenderObject render = tester.renderObject(find.byType(DesignRectangle));
       await pump(const HexColor(0x00FF00));
@@ -291,23 +320,8 @@ void main() {
   });
 
   group('layer opacity', () {
-    Future<List<int> Function(int, int)> capture(WidgetTester tester, Widget widget) async {
-      const Key boundary = Key('opacity');
-      await tester.pumpWidget(
-        Center(
-          child: RepaintBoundary(key: boundary, child: widget),
-        ),
-      );
-      final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-      late Uint8List rgba;
-      await tester.runAsync(() async {
-        final ui.Image image = await render.toImage();
-        rgba = (await image.toByteData())!.buffer.asUint8List();
-        image.dispose();
-      });
-      final int w = render.size.width.toInt();
-      return (int x, int y) => rgba.sublist((y * w + x) * 4, (y * w + x) * 4 + 4);
-    }
+    Future<List<int> Function(int, int)> capture(WidgetTester tester, Widget widget) async =>
+        (await captureWidget(tester, widget, alignment: Alignment.center, premultiplied: true)).pixelAt;
 
     testWidgets('fades the layer as one: its fill doesn\'t show through its stroke', (tester) async {
       final List<int> Function(int, int) at = await capture(
@@ -315,10 +329,11 @@ void main() {
         const Padding(
           padding: EdgeInsets.all(10),
           child: DesignRectangle(
-            layout: ShapeLayout(width: 60, height: 60),
+            width: 60,
+            height: 60,
             appearance: ShapeAppearance(opacity: 50),
             fill: [.solid(HexColor(0xFF0000))],
-            stroke: Stroke(fill: [.solid(HexColor(0x0000FF))], weight: 8, align: .center),
+            stroke: Stroke.color(HexColor(0x0000FF), weight: 8, position: .center),
           ),
         ),
       );
@@ -331,12 +346,8 @@ void main() {
       Widget over(ShapeAppearance appearance) => Stack(
         textDirection: TextDirection.ltr,
         children: <Widget>[
-          const DesignRectangle(layout: ShapeLayout(width: 20, height: 20), fill: [.solid(HexColor(0xFF0000))]),
-          DesignRectangle(
-            layout: const ShapeLayout(width: 20, height: 20),
-            appearance: appearance,
-            fill: const [.solid(HexColor(0x808080))],
-          ),
+          const DesignRectangle(width: 20, height: 20, fill: [.solid(HexColor(0xFF0000))]),
+          DesignRectangle(width: 20, height: 20, appearance: appearance, fill: const [.solid(HexColor(0x808080))]),
         ],
       );
       // Red times mid grey: the red halves, the black stays black.
@@ -358,10 +369,11 @@ void main() {
       final List<int> Function(int, int) at = await capture(
         tester,
         const DesignRectangle(
-          layout: ShapeLayout(width: 20, height: 20),
+          width: 20,
+          height: 20,
           appearance: ShapeAppearance(opacity: 0),
           fill: [.solid(HexColor(0xFF0000))],
-          effects: [DropShadow(color: HexColor(0x000000))],
+          effects: [DropShadow(y: 0, blur: 0, color: HexColor(0x000000))],
         ),
       );
       expect(at(10, 10), <int>[0, 0, 0, 0]);
@@ -371,24 +383,101 @@ void main() {
   // ignore_for_file: sized_box_for_whitespace
   group('parity with Container', () {
     Future<(Size, Uint8List)> capture(WidgetTester tester, Widget widget, {TextDirection textDirection = .ltr}) async {
-      const Key boundary = Key('parity');
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: textDirection,
-          child: Center(
-            child: RepaintBoundary(key: boundary, child: widget),
-          ),
-        ),
+      final Pixels pixels = await captureWidget(
+        tester,
+        widget,
+        alignment: Alignment.center,
+        textDirection: textDirection,
+        premultiplied: true,
       );
-      final RenderRepaintBoundary render = tester.renderObject<RenderRepaintBoundary>(find.byKey(boundary));
-      late Uint8List bytes;
-      await tester.runAsync(() async {
-        final ui.Image image = await render.toImage();
-        bytes = (await image.toByteData())!.buffer.asUint8List();
-        image.dispose();
-      });
-      return (render.size, bytes);
+      return (tester.getSize(find.byKey(captureKey)), pixels.rgba);
     }
+
+    group('edge-case paints', () {
+      const List<Fill> empty = <Fill>[
+        .linearGradient(stops: <GradientStop>[]),
+        .radialGradient(stops: <GradientStop>[]),
+        .angularGradient(stops: <GradientStop>[]),
+        .diamondGradient(stops: <GradientStop>[]),
+      ];
+
+      test('an empty gradient creates transparent paint', () {
+        for (final Fill fill in empty) {
+          final Paint paint = paintFor(fill, const Rect.fromLTWH(0, 0, 20, 20));
+          expect(paint.color.a, 0, reason: '$fill');
+          expect(paint.shader, isNull, reason: '$fill');
+        }
+      });
+
+      test('an empty gradient is never opaque', () {
+        for (final Fill fill in empty) {
+          expect(isOpaque(fill), isFalse, reason: '$fill');
+        }
+      });
+
+      testWidgets('angular and diamond gradients include stops past the sixteenth', (tester) async {
+        await tester.runAsync(DesignShaders.load);
+        final List<GradientStop> stops = <GradientStop>[
+          for (int i = 0; i < 16; i++) GradientStop(i * 5.0, const HexColor(0xFF0000)),
+          const GradientStop(85, HexColor(0x0000FF)),
+          const GradientStop(100, HexColor(0x0000FF)),
+        ];
+        for (final (Fill fill, int x, int y) in <(Fill, int, int)>[
+          (
+            Fill.angularGradient(stops: stops, end: const GradientHandle(1, 0.5), width: const GradientHandle(0.5, 1)),
+            80,
+            32,
+          ),
+          (Fill.diamondGradient(stops: stops), 98, 50),
+        ]) {
+          final (_, Uint8List pixels) = await capture(
+            tester,
+            DesignRectangle(width: 100, height: 100, fill: <Fill>[fill]),
+          );
+          expect(tester.takeException(), isNull, reason: '$fill');
+          final int at = (y * 100 + x) * 4;
+          expect(pixels.sublist(at, at + 4), <int>[0, 0, 255, 255], reason: '$fill');
+        }
+      });
+
+      testWidgets('tiny dashes are solid below a quarter pixel and remain dashes when magnified', (tester) async {
+        addTearDown(tester.view.reset);
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = const Size(500, 320);
+        const StrokeStyle tiny = .custom(<double>[0.01, 0.01]);
+        Future<Uint8List> pixels(StrokeStyle style, double scale) async {
+          final (_, Uint8List rgba) = await capture(
+            tester,
+            SizedBox(
+              width: 400,
+              height: 280,
+              child: Align(
+                alignment: .topLeft,
+                child: Transform.scale(
+                  scale: scale,
+                  alignment: .topLeft,
+                  child: DesignRectangle(
+                    width: 24,
+                    height: 16,
+                    stroke: Stroke(
+                      fill: const <Fill>[.solid(HexColor(0xFF0000))],
+                      position: .inside,
+                      weight: 3,
+                      settings: .basic(style: style),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          return rgba;
+        }
+
+        expect(listEquals(await pixels(tiny, 1), await pixels(const .solid(), 1)), isTrue);
+        expect(listEquals(await pixels(tiny, 16), await pixels(const .solid(), 16)), isFalse);
+      });
+    });
 
     Future<void> expectIdentical(
       WidgetTester tester,
@@ -410,7 +499,8 @@ void main() {
         tester,
         Container(width: 100, height: 60, color: const Color(0xFF3366CC).withValues(alpha: 0.5)),
         const DesignRectangle(
-          layout: ShapeLayout(width: 100, height: 60),
+          width: 100,
+          height: 60,
           appearance: ShapeAppearance(opacity: 50),
           fill: [.solid(HexColor(0x3366CC))],
         ),
@@ -418,26 +508,22 @@ void main() {
     });
 
     testWidgets('width only', (tester) async {
-      await expectIdentical(tester, Container(width: 100), const DesignRectangle(layout: ShapeLayout(width: 100)));
+      await expectIdentical(tester, Container(width: 100), const DesignRectangle(width: 100));
     });
 
     testWidgets('height only', (tester) async {
-      await expectIdentical(tester, Container(height: 100), const DesignRectangle(layout: ShapeLayout(height: 100)));
+      await expectIdentical(tester, Container(height: 100), const DesignRectangle(height: 100));
     });
 
     testWidgets('width and height', (tester) async {
-      await expectIdentical(
-        tester,
-        Container(width: 100, height: 100),
-        const DesignRectangle(layout: ShapeLayout(width: 100, height: 100)),
-      );
+      await expectIdentical(tester, Container(width: 100, height: 100), const DesignRectangle(width: 100, height: 100));
     });
 
     testWidgets('width, height and color', (tester) async {
       await expectIdentical(
         tester,
         Container(width: 100, height: 100, color: Colors.red),
-        DesignRectangle(layout: const ShapeLayout(width: 100, height: 100), fill: [.solid(.fromColor(Colors.red))]),
+        DesignRectangle(width: 100, height: 100, fill: [.solid(.fromColor(Colors.red))]),
       );
     });
 
@@ -452,7 +538,8 @@ void main() {
           ),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           fill: [
             .linearGradient(
               begin: const GradientHandle(0, 0),
@@ -485,7 +572,8 @@ void main() {
     );
 
     Widget gradientBox(Alignment begin, Alignment end) => DesignRectangle(
-      layout: const ShapeLayout(width: 100, height: 100),
+      width: 100,
+      height: 100,
       fill: [
         Fill.linearGradient(
           begin: .fromAlignment(begin),
@@ -517,7 +605,8 @@ void main() {
           decoration: const BoxDecoration(gradient: RadialGradient(colors: [Colors.green, Colors.red])),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           fill: [
             .radialGradient(
               stops: [GradientStop(0, .fromColor(Colors.green)), GradientStop(100, .fromColor(Colors.red))],
@@ -531,7 +620,8 @@ void main() {
       final (Size size, Uint8List pixels) = await capture(
         tester,
         const DesignRectangle(
-          layout: ShapeLayout(width: 200, height: 100),
+          width: 200,
+          height: 100,
           fill: [
             .radialGradient(
               center: GradientHandle(0, 0.5),
@@ -551,8 +641,7 @@ void main() {
     });
 
     testWidgets('a gradient\'s opacity fades every stop, on top of their own', (tester) async {
-      DesignRectangle box(Fill fill) =>
-          DesignRectangle(layout: const ShapeLayout(width: 100, height: 100), fill: [fill]);
+      DesignRectangle box(Fill fill) => DesignRectangle(width: 100, height: 100, fill: [fill]);
       await expectIdentical(
         tester,
         box(
@@ -589,11 +678,151 @@ void main() {
       );
     });
 
+    testWidgets('an angular gradient turns clockwise from its end handle towards its width handle', (tester) async {
+      await tester.runAsync(DesignShaders.load);
+      final (Size size, Uint8List pixels) = await capture(
+        tester,
+        const DesignRectangle(
+          width: 200,
+          height: 200,
+          fill: [
+            .angularGradient(
+              end: GradientHandle(1, 0.5),
+              width: GradientHandle(0.5, 1),
+              stops: [GradientStop(0, HexColor(0x000000)), GradientStop(100, HexColor(0xFFFFFF))],
+            ),
+          ],
+        ),
+      );
+      int red(int x, int y) => pixels[(y * size.width.toInt() + x) * 4];
+      expect(red(180, 101), lessThan(10), reason: 'just past the end handle: first stop');
+      expect(red(100, 180), inInclusiveRange(58, 70), reason: 'a quarter turn, towards width');
+      expect(red(20, 100), inInclusiveRange(122, 133), reason: 'half a turn');
+      expect(red(100, 20), inInclusiveRange(185, 197), reason: 'three quarters');
+      expect(red(180, 99), greaterThan(245), reason: 'just before the end handle again: last stop');
+    });
+
+    testWidgets('an angular gradient\'s seam is smoothed as the export smooths it, the center too', (tester) async {
+      await tester.runAsync(DesignShaders.load);
+      // A pixel of the capture is a pixel of the screen.
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      // The fill/angular_rotated case: its 1x export's pixels along the seam, where the last stop meets the first.
+      final (Size size, Uint8List pixels) = await capture(
+        tester,
+        const DesignRectangle(
+          width: 100,
+          height: 60,
+          fill: [
+            .angularGradient(
+              end: GradientHandle(1, 1),
+              width: GradientHandle(0, 1),
+              stops: [GradientStop(0, HexColor(0xFFCC33)), GradientStop(100, HexColor(0x6E2BD9))],
+            ),
+          ],
+        ),
+      );
+      const Map<(int, int), List<int>> exported = <(int, int), List<int>>{
+        (50, 30): [197, 139, 118],
+        (51, 30): [135, 71, 188],
+        (52, 31): [183, 124, 134],
+        (53, 32): [234, 181, 74],
+        (54, 32): [165, 105, 154],
+        (55, 33): [200, 143, 114],
+        (74, 44): [164, 103, 155],
+        (99, 59): [165, 104, 155],
+      };
+      for (final MapEntry<(int, int), List<int>>(key: (int x, int y), value: List<int> rgb) in exported.entries) {
+        final int at = (y * size.width.toInt() + x) * 4;
+        for (int c = 0; c < 3; c++) {
+          expect(pixels[at + c], closeTo(rgb[c], 3), reason: '($x, $y) channel $c');
+        }
+      }
+    });
+
+    testWidgets('zoomed in, an angular gradient\'s seam is smoothed over a pixel of the screen', (tester) async {
+      await tester.runAsync(DesignShaders.load);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      // The seam runs right from the center, 0.4 of a screen pixel into a row.
+      final (Size size, Uint8List pixels) = await capture(
+        tester,
+        SizedBox(
+          width: 200,
+          height: 200,
+          child: Transform.scale(
+            scale: 4,
+            alignment: Alignment.topLeft,
+            child: const Align(
+              alignment: Alignment.topLeft,
+              child: DesignRectangle(
+                width: 50,
+                height: 50,
+                fill: [
+                  .angularGradient(
+                    center: GradientHandle(0.5, 0.502),
+                    end: GradientHandle(1, 0.502),
+                    width: GradientHandle(0.5, 1.002),
+                    stops: [GradientStop(0, HexColor(0x000000)), GradientStop(100, HexColor(0xFFFFFF))],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      final List<int> greys = <int>[
+        for (int y = 90; y < 110; y++)
+          if (pixels[(y * size.width.toInt() + 150) * 4] case final int red when red > 20 && red < 235) y,
+      ];
+      expect(greys, <int>[100]);
+    });
+
+    testWidgets('a diamond gradient adds the distances along its two axes', (tester) async {
+      await tester.runAsync(DesignShaders.load);
+      final (Size size, Uint8List pixels) = await capture(
+        tester,
+        const DesignRectangle(
+          width: 200,
+          height: 200,
+          fill: [
+            .diamondGradient(
+              end: GradientHandle(1, 0.5),
+              width: GradientHandle(0.5, 1),
+              stops: [GradientStop(0, HexColor(0x000000)), GradientStop(100, HexColor(0xFFFFFF))],
+            ),
+          ],
+        ),
+      );
+      int red(int x, int y) => pixels[(y * size.width.toInt() + x) * 4];
+      expect(red(150, 100), red(125, 125), reason: 'half way along one axis, a quarter along each');
+      expect(red(150, 100), inInclusiveRange(120, 135));
+      expect(red(175, 175), greaterThan(245), reason: 'past the diamond: last stop');
+    });
+
+    testWidgets('a gradient with one stop paints its color all over', (tester) async {
+      final (Size size, Uint8List pixels) = await capture(
+        tester,
+        const DesignRectangle(
+          width: 100,
+          height: 60,
+          fill: [
+            .linearGradient(stops: [GradientStop(30, HexColor(0x0D99FF))]),
+          ],
+        ),
+      );
+      for (final (int x, int y) in const <(int, int)>[(2, 2), (50, 30), (97, 57)]) {
+        final int at = (y * size.width.toInt() + x) * 4;
+        expect(pixels.sublist(at, at + 4), [13, 153, 255, 255]);
+      }
+    });
+
     testWidgets('collinear radial handles paint the last stop', (tester) async {
       final (Size size, Uint8List pixels) = await capture(
         tester,
         const DesignRectangle(
-          layout: ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           fill: [
             .radialGradient(
               end: GradientHandle(1, 0.5),
@@ -616,7 +845,8 @@ void main() {
           decoration: BoxDecoration(color: Colors.red, borderRadius: .circular(10)),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           appearance: const ShapeAppearance(cornerRadius: .all(10)),
           fill: [.solid(.fromColor(Colors.red))],
         ),
@@ -646,7 +876,8 @@ void main() {
             ),
           ),
           DesignRectangle(
-            layout: const ShapeLayout(width: 100, height: 100),
+            width: 100,
+            height: 100,
             appearance: ShapeAppearance(
               cornerRadius: .only(
                 topLeft: tl ? r : 0,
@@ -675,10 +906,11 @@ void main() {
           ),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           appearance: const ShapeAppearance(cornerRadius: .all(20)),
           fill: [.solid(.fromColor(Colors.red))],
-          stroke: Stroke(fill: [.solid(.fromColor(Colors.green))], weight: 4, align: .inside),
+          stroke: Stroke.color(.fromColor(Colors.green), weight: 4, position: .inside),
         ),
       );
     });
@@ -731,12 +963,11 @@ void main() {
             Padding(
               padding: const .all(20),
               child: DesignRectangle(
-                layout: const ShapeLayout(width: 60, height: 40),
+                width: 60,
+                height: 40,
                 appearance: ShapeAppearance(cornerRadius: .all(radius)),
                 fill: const [.solid(HexColor(0xE7EEFF))],
-                effects: const [
-                  DropShadow(position: Position(y: 2), blur: 2.3548 * sigma, color: HexColor(0x000000, opacity: 20)),
-                ],
+                effects: const [DropShadow(y: 2, blur: 2.3548 * sigma, color: HexColor(0x000000, opacity: 20))],
               ),
             ),
           );
@@ -747,10 +978,7 @@ void main() {
     });
 
     testWidgets('an opaque color, as Container and ColoredBox paint it', (tester) async {
-      const DesignRectangle box = DesignRectangle(
-        layout: ShapeLayout(width: 326, height: 157),
-        fill: [.solid(HexColor(0xE7EEFF))],
-      );
+      const DesignRectangle box = DesignRectangle(width: 326, height: 157, fill: [.solid(HexColor(0xE7EEFF))]);
       await expectIdentical(tester, Container(width: 326, height: 157, color: const Color(0xFFE7EEFF)), box);
       await expectIdentical(
         tester,
@@ -765,10 +993,7 @@ void main() {
           await expectIdentical(
             tester,
             Container(width: 40, height: 20, color: flutter(hex, opacity)),
-            DesignRectangle(
-              layout: const ShapeLayout(width: 40, height: 20),
-              fill: [.solid(HexColor(hex, opacity: opacity))],
-            ),
+            DesignRectangle(width: 40, height: 20, fill: [.solid(HexColor(hex, opacity: opacity))]),
             label: '${hex.toRadixString(16)} at $opacity%',
           );
         }
@@ -798,7 +1023,8 @@ void main() {
             ),
           ),
           DesignRectangle(
-            layout: const ShapeLayout(width: 40, height: 20),
+            width: 40,
+            height: 20,
             fill: [for (final (int hex, double opacity) in stack) .solid(HexColor(hex, opacity: opacity))],
           ),
           label: '$stack',
@@ -820,10 +1046,11 @@ void main() {
             ),
           ),
           DesignRectangle(
-            layout: const ShapeLayout(width: 100, height: 100),
+            width: 100,
+            height: 100,
             appearance: ShapeAppearance(cornerRadius: .all(radius)),
             fill: const [.solid(HexColor(0xD46060))],
-            stroke: const Stroke(fill: [.solid(HexColor(0x3366CC, opacity: 50))], weight: 4, align: .inside),
+            stroke: const Stroke.color(HexColor(0x3366CC, opacity: 50), weight: 4, position: .inside),
           ),
           label: 'radius $radius',
         );
@@ -863,18 +1090,14 @@ void main() {
     }
 
     testWidgets('nothing painted is not hit', (tester) async {
-      await expectSameHits(
-        tester,
-        Container(width: 100, height: 100),
-        const DesignRectangle(layout: ShapeLayout(width: 100, height: 100)),
-      );
+      await expectSameHits(tester, Container(width: 100, height: 100), const DesignRectangle(width: 100, height: 100));
     });
 
     testWidgets('a fill is hit across a square box', (tester) async {
       await expectSameHits(
         tester,
         Container(width: 100, height: 100, color: Colors.red),
-        DesignRectangle(layout: const ShapeLayout(width: 100, height: 100), fill: [.solid(.fromColor(Colors.red))]),
+        DesignRectangle(width: 100, height: 100, fill: [.solid(.fromColor(Colors.red))]),
       );
     });
 
@@ -882,10 +1105,7 @@ void main() {
       await expectSameHits(
         tester,
         Container(width: 100, height: 100, color: const Color(0x00000000)),
-        const DesignRectangle(
-          layout: ShapeLayout(width: 100, height: 100),
-          fill: [.solid(HexColor(0x000000, opacity: 0))],
-        ),
+        const DesignRectangle(width: 100, height: 100, fill: [.solid(HexColor(0x000000, opacity: 0))]),
       );
     });
 
@@ -898,7 +1118,8 @@ void main() {
           decoration: BoxDecoration(color: Colors.red, borderRadius: .circular(50)),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           appearance: const ShapeAppearance(cornerRadius: .all(50)),
           fill: [.solid(.fromColor(Colors.red))],
         ),
@@ -917,7 +1138,8 @@ void main() {
           ),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           appearance: const ShapeAppearance(cornerRadius: .only(topLeft: 40, bottomRight: 20)),
           fill: [.solid(.fromColor(Colors.red))],
         ),
@@ -936,9 +1158,10 @@ void main() {
           ),
         ),
         DesignRectangle(
-          layout: const ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           appearance: const ShapeAppearance(cornerRadius: .all(30)),
-          stroke: Stroke(fill: [.solid(.fromColor(Colors.green))], weight: 4, align: .inside),
+          stroke: Stroke.color(.fromColor(Colors.green), weight: 4, position: .inside),
         ),
       );
     });
@@ -955,16 +1178,17 @@ void main() {
           ),
         ),
         const DesignRectangle(
-          layout: ShapeLayout(width: 100, height: 100),
+          width: 100,
+          height: 100,
           appearance: ShapeAppearance(cornerRadius: .all(30)),
-          effects: [DropShadow(position: Position(x: 8, y: 8), blur: 6, color: HexColor(0x000000))],
+          effects: [DropShadow(x: 8, y: 8, blur: 6, color: HexColor(0x000000))],
         ),
       );
     });
 
     testWidgets('a smoothed corner is hit only inside its own outline', (tester) async {
       const CornerRadius radius = CornerRadius.all(30);
-      final ui.Path outline = buildCornerPath(box, radius, 60);
+      final ui.Path outline = cornerPath(box, radius, 60);
       final List<Offset> inside = grid.where(outline.contains).toList();
       expect(
         inside,
@@ -975,7 +1199,8 @@ void main() {
         await hitsOf(
           tester,
           const DesignRectangle(
-            layout: ShapeLayout(width: 100, height: 100),
+            width: 100,
+            height: 100,
             appearance: ShapeAppearance(cornerRadius: radius, cornerSmoothing: 60),
             fill: [.solid(HexColor(0x000000))],
           ),

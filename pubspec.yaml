@@ -1,6 +1,6 @@
 name: design_widgets
-description: "Flutter widgets for design layers, with stacked fills, strokes and effects."
-version: 0.1.0
+description: "Flutter widgets that draw design layers: rectangles, ellipses, lines, text and frames with auto layout, stacked fills, strokes, effects and glass."
+version: 0.2.0
 homepage: https://github.com/Boburshoh/design_widgets
 repository: https://github.com/Boburshoh/design_widgets
 issue_tracker: https://github.com/Boburshoh/design_widgets/issues
@@ -9,14 +9,22 @@ topics:
   - design
   - ui
   - gradient
-  - figma
+  - graphics
 screenshots:
-  - description: "A button, gradients and a progressive blur drawn with design_widgets."
-    path: screenshots/example.png
+  - description: "Shapes: gradients, corners, ellipse arcs and rings, lines with end caps, blend modes."
+    path: screenshots/shapes.png
+  - description: "Text: styled segments, lists, underlines, OpenType features, image fills and outlines."
+    path: screenshots/text.png
+  - description: "Frames: auto layout, wrapping, grid, baseline alignment and constraints."
+    path: screenshots/frames.png
+  - description: "Effects: shadows, layer and background blurs, noise, texture and glass."
+    path: screenshots/effects.png
+  - description: "Images: fill, fit, crop and tile, adjustments, an image stroke and a pattern."
+    path: screenshots/images.png
 
 environment:
-  sdk: ^3.13.4
-  flutter: ">=3.47.0"
+  sdk: ^3.13.7
+  flutter: '>=3.47.9'
 
 dependencies:
   flutter:
@@ -26,3 +34,20 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  leak_tracker_flutter_testing: ^3.0.10
+  material_ui: ^1.11.1
+
+flutter:
+  assets:
+    - assets/noise_seed_coefficients.bin
+  shaders:
+    - shaders/blend_modes.frag
+    - shaders/gaussian_blur.frag
+    - shaders/background_blur_resolve.frag
+    - shaders/angular_diamond_gradients.frag
+    - shaders/noise.frag
+    - shaders/texture.frag
+    - shaders/glass.frag
+    - shaders/glass_height_map.frag
+    - shaders/image_paint.frag
+    - shaders/pattern_paint.frag

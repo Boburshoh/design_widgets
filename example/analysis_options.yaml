@@ -7,3 +7,6 @@ analyzer:
     - ios/**
     - web/**
     - macos/**
+
+formatter:
+  page_width: 120

@@ -31,3 +31,6 @@ jobs:
 
       - name: Validate the package for pub.dev
         run: make publish-check
+
+      - name: Build the example for the web with WebAssembly
+        run: cd example && flutter build web --wasm

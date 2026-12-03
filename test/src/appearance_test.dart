@@ -2,6 +2,24 @@ import 'package:design_widgets/design_widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('copyWith', () {
+    test('each appearance changes only what is given', () {
+      const ShapeAppearance shape = ShapeAppearance(opacity: 50, cornerRadius: .all(4), cornerSmoothing: 60);
+      expect(shape.copyWith(), shape);
+      expect(
+        shape.copyWith(blendMode: .multiply, cornerRadius: const CornerRadius.all(8)),
+        const ShapeAppearance(opacity: 50, cornerRadius: .all(8), cornerSmoothing: 60, blendMode: .multiply),
+      );
+      expect(const TextAppearance().copyWith(opacity: 20), const TextAppearance(opacity: 20));
+      expect(
+        const GroupAppearance(opacity: 20).copyWith(blendMode: .normal),
+        const GroupAppearance(opacity: 20, blendMode: .normal),
+      );
+      final Appearance appearance = shape;
+      expect(appearance.copyWith(opacity: 10), isA<ShapeAppearance>());
+    });
+  });
+
   group('Appearance', () {
     test('defaults to fully opaque, sharp corners and no smoothing', () {
       const ShapeAppearance appearance = ShapeAppearance();

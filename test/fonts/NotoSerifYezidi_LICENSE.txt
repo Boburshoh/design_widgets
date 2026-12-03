@@ -1,0 +1,10 @@
+Noto Serif Yezidi, copied from macOS (/System/Library/Fonts/Supplemental/NotoSerifYezidi-Regular.otf) as a small font
+with CFF outlines for the outline tests.
+
+Copyright 2020 Google Inc. All Rights Reserved.
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1, as its name table states.
+The licence: https://openfontlicense.org (formerly http://scripts.sil.org/OFL).
+
+NotoSerifYezidi-Regular.coretext.json holds its glyphs 0 to 55 as macOS's CoreText reads them
+(CTFontCreatePathForGlyph at the font's units per em), the reference the outline test compares against.

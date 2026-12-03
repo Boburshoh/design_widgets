@@ -1,9 +1,25 @@
 import 'package:design_widgets/design_widgets.dart';
+import 'package:design_widgets/rendering.dart' show CornerRadiusRendering;
 import 'package:flutter/painting.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('copyWith changes only the corners given', () {
+    expect(
+      const CornerRadius.all(4).copyWith(topLeft: 0),
+      const CornerRadius.only(topRight: 4, bottomRight: 4, bottomLeft: 4),
+    );
+    expect(CornerRadius.zero.copyWith(), CornerRadius.zero);
+  });
+
   group('CornerRadius', () {
+    test('only() rejects a negative radius', () {
+      expect(
+        () => CornerRadius.only(bottomRight: -1),
+        throwsA(isA<AssertionError>().having((AssertionError e) => e.message, 'message', 'corner radii must be >= 0')),
+      );
+    });
+
     test('all() and only() with equal corners are equal', () {
       expect(
         const CornerRadius.all(22),

@@ -1,0 +1,12 @@
+Source Sans 3 VF (SourceSans3VF-Upright.otf), from https://github.com/adobe-fonts/source-sans (release branch,
+VF/SourceSans3VF-Upright.otf, release 3.052R), as a variable font with CFF2 outlines for the outline tests.
+
+Copyright 2010-2024 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'. All Rights Reserved. Source is a
+trademark of Adobe in the United States and/or other countries.
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+The licence: https://openfontlicense.org (formerly http://scripts.sil.org/OFL).
+
+SourceSans3VF-Upright.coretext.json holds its glyphs 0 to 60 at weights 200, 400, 650 and 900 as macOS's CoreText reads
+them (CTFontCreatePathForGlyph and CTFontGetAdvancesForGlyphs at the font's units per em, the weight set through
+kCTFontVariationAttribute), the reference the CFF2 outline test compares against.

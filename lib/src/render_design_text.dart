@@ -2,58 +2,137 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 
 import 'appearance.dart';
+import 'awaited_resource.dart';
+import 'backdrop_handoff.dart';
+import 'backdrop_paint_scope.dart';
+import 'backdrop_painter.dart';
+import 'blend_drawing.dart' show designBlendOf;
+import 'blur_quality.dart';
+import 'box_content.dart';
 import 'design_fonts.dart';
-import 'design_text.dart';
+import 'drawn_text.dart';
 import 'effect.dart';
+import 'effect_plan.dart';
 import 'fill.dart';
-import 'font_name.dart';
-import 'layout.dart';
+import 'font_registry.dart';
+import 'glass_drawing.dart';
+import 'image_resources.dart';
+import 'layer_wrapper.dart';
+import 'paint_version.dart';
+import 'paints.dart';
+import 'paragraph.dart';
+import 'paragraph_breaks.dart';
+import 'pattern_resources.dart';
+import 'pixel_grid.dart' show DrawsAtViewPixels, screenPixelOf;
+import 'render_work_counts.dart';
 import 'stroke.dart';
+import 'stroke_painting.dart' show strokeReach;
+import 'stroke_rendering.dart';
+import 'styled_text_segment.dart';
+import 'text_glyphs.dart';
+import 'text_lines.dart';
 import 'text_paint_plan.dart';
+import 'text_paragraphs.dart';
+import 'text_resizing.dart';
+import 'text_runs.dart';
+import 'text_style.dart';
+import 'text_typeset.dart';
+import 'text_work_counts.dart';
+import 'texture_drawing.dart' show textureOriginOf;
 import 'typography.dart';
 
+final class _TextPatternParentData extends ContainerBoxParentData<RenderBox> {}
+
 /// Lays out a text in its box and paints its fill, stroke and effects.
-class RenderDesignText extends RenderBox {
-  /// Creates a render object with the given configuration.
+final class RenderDesignText extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, ContainerBoxParentData<RenderBox>>,
+        AwaitsDesignResources,
+        DrawsDesignBackdrop,
+        DrawsAtViewPixels,
+        KeepsPaintVersion
+    implements RenderDesignBlended, BoxContent, ReflowsAtWidth, HasKnownPaintBounds {
+  /// Lays [text] out by its typography and resizing, and draws its letters with [fill], [stroke] and [effects].
   RenderDesignText({
     required this._text,
-    required this._fontName,
-    required this._fontSize,
-    required this._lineHeight,
-    required this._letterSpacing,
-    required this._textAlignHorizontal,
-    required this._textLayout,
-    required this._verticalTrim,
-    required this._appearance,
-    required this._fill,
-    required this._stroke,
-    required this._effects,
-  });
+    FontRegistry? fonts,
+    this._segments = const <StyledTextSegment>[],
+    this._typography = const DesignTypography(),
+    this._paragraph = const DesignParagraph(),
+    this._alignment = const TextAlignment(),
+    this._resizing = TextResizing.autoWidth,
+    this._verticalTrim = .standard,
+    this._truncateText = false,
+    this._maxLines,
+    this._wrapStyle = .auto,
+    this._hangingPunctuation = false,
+    this._hangingLists = false,
+    this._textScaler,
+    this._semanticsLabel,
+    this._onLinkTap,
+    this._appearance = const TextAppearance(),
+    this._fill = const <Fill>[],
+    this._stroke,
+    this._effects = const <TextEffect>[],
+  }) : _fonts = fonts ?? DesignFonts.registry;
 
-  /// Creates the render object [widget] draws with.
-  factory RenderDesignText.fromWidget(DesignText widget) => RenderDesignText(
-    text: widget.text,
-    fontName: widget.fontName,
-    fontSize: widget.fontSize,
-    lineHeight: widget.lineHeight,
-    letterSpacing: widget.letterSpacing,
-    textAlignHorizontal: widget.textAlignHorizontal,
-    textLayout: widget.layout,
-    verticalTrim: widget.verticalTrim,
-    appearance: widget.appearance,
-    fill: widget.fill,
-    stroke: widget.stroke,
-    effects: widget.effects,
-  );
+  /// The registry whose fonts and fallbacks this text draws with.
+  FontRegistry get fonts => _fonts;
+  FontRegistry _fonts;
+  set fonts(FontRegistry value) {
+    if (identical(_fonts, value)) return;
+    _fonts = value;
+    _retypeset();
+  }
 
   /// The text shaped in its font; kept while only its paints change.
-  _Typeset? _typeset;
+  TextTypeset? _typeset;
+
+  /// The work its typeset has done so far, for tests to read; null while it has none.
+  @visibleForTesting
+  TextWorkCounts? get debugWorkCounts => _typeset?.workCounts;
 
   /// The layers painted over [_typeset]'s letters.
   TextPaintPlan? _plan;
+  LaidOutText? _planLayout;
+  final GlassHeightMapCache _glassMaps = GlassHeightMapCache();
+
+  /// A text of mixed fills' plans: one for each fill its runs take, each drawing only those runs' letters.
+  List<(TextPaintPlan, TextGlyphs)>? _groupPlans;
+
+  late final ImagePaints _images = ImagePaints(forgetAwaitedResource);
+  final PatternPaints _patterns = PatternPaints();
+
+  Iterable<RenderPatternSource> get _patternChildren => patternRenderChildren(firstChild, childAfter);
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _TextPatternParentData) child.parentData = _TextPatternParentData();
+  }
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {}
+
+  /// Supplies the widget's local image configuration.
+  @internal
+  set imageConfiguration(ImageConfiguration value) {
+    if (_images.configure(value)) _replan();
+  }
+
+  void _keepImages() {
+    if (!_images.holdsPictures) return;
+    _images.keep(_paints());
+  }
+
+  List<Fill> _paints() => <Fill>[
+    ..._fill,
+    ...?_stroke?.fill,
+    for (final StyledTextSegment segment in _segments) ...?segment.fill,
+  ];
 
   /// The text; lines break at `\n` and U+2028.
   String get text => _text;
@@ -65,58 +144,98 @@ class RenderDesignText extends RenderBox {
     markNeedsSemanticsUpdate();
   }
 
-  /// The font, by the names inside its file.
-  FontName get fontName => _fontName;
-  FontName _fontName;
-  set fontName(FontName value) {
-    if (sameFont(_fontName, value)) return;
-    _fontName = value;
+  /// The text's runs styled apart, in order; empty for a text of one style.
+  List<StyledTextSegment> get segments => _segments;
+  List<StyledTextSegment> _segments;
+  set segments(List<StyledTextSegment> value) {
+    if (listEquals(_segments, value) &&
+        value.indexed.every((entry) => drawingFillsEqual(_segments[entry.$1].fill, entry.$2.fill))) {
+      return;
+    }
+    _segments = value;
+    _keepImages();
+    _retypeset();
+    markNeedsSemanticsUpdate();
+  }
+
+  /// How its font sizes and their pixel lengths are scaled.
+  TextScaler? get textScaler => _textScaler;
+  TextScaler? _textScaler;
+  set textScaler(TextScaler? value) {
+    if (_textScaler == value) return;
+    _textScaler = value;
     _retypeset();
   }
 
-  /// The font size, in logical pixels.
-  double get fontSize => _fontSize;
-  double _fontSize;
-  set fontSize(double value) {
-    if (_fontSize == value) return;
-    _fontSize = value;
+  /// What assistive technology reads in place of the characters.
+  String? get semanticsLabel => _semanticsLabel;
+  String? _semanticsLabel;
+  set semanticsLabel(String? value) {
+    if (_semanticsLabel == value) return;
+    _semanticsLabel = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  /// Called with the URL of a segment whose link is activated.
+  ValueChanged<String>? get onLinkTap => _onLinkTap;
+  ValueChanged<String>? _onLinkTap;
+  set onLinkTap(ValueChanged<String>? value) {
+    if (_onLinkTap == value) return;
+    _onLinkTap = value;
+    markNeedsSemanticsUpdate();
+  }
+
+  /// How its letters are set.
+  DesignTypography get typography => _typography;
+  DesignTypography _typography;
+  set typography(DesignTypography value) {
+    if (_typography == value) return;
+    _typography = value;
     _retypeset();
   }
 
-  /// The distance from one baseline to the next.
-  LineHeight get lineHeight => _lineHeight;
-  LineHeight _lineHeight;
-  set lineHeight(LineHeight value) {
-    if (_lineHeight == value) return;
-    _lineHeight = value;
+  /// How its paragraphs are set.
+  DesignParagraph get paragraph => _paragraph;
+  DesignParagraph _paragraph;
+  set paragraph(DesignParagraph value) {
+    if (_paragraph == value) return;
+    _paragraph = value;
     _retypeset();
+    markNeedsSemanticsUpdate();
   }
 
-  /// The space added between letters, not after a line's last one.
-  LetterSpacing get letterSpacing => _letterSpacing;
-  LetterSpacing _letterSpacing;
-  set letterSpacing(LetterSpacing value) {
-    if (_letterSpacing == value) return;
-    _letterSpacing = value;
-    _retypeset();
+  /// Where its lines sit in the box.
+  TextAlignment get alignment => _alignment;
+  TextAlignment _alignment;
+  set alignment(TextAlignment value) {
+    if (_alignment == value) return;
+    final bool across = _alignment.horizontal != value.horizontal;
+    _alignment = value;
+    if (across) {
+      _retypeset();
+    } else {
+      _glassMaps.forget();
+      _plan = null;
+      _groupPlans = null;
+      _segmentBoxes = null;
+      if (_hasLinks) markNeedsSemanticsUpdate();
+      // A fixed box's first baseline moves with its lines, and what lines it up by baseline must lay out again.
+      if (_resizing is TextFixedSize) {
+        markNeedsLayout();
+      } else {
+        markNeedsPaint();
+      }
+    }
   }
 
-  /// Where each line sits across the box.
-  HorizontalTextAlign get textAlignHorizontal => _textAlignHorizontal;
-  HorizontalTextAlign _textAlignHorizontal;
-  set textAlignHorizontal(HorizontalTextAlign value) {
-    if (_textAlignHorizontal == value) return;
-    _textAlignHorizontal = value;
-    _retypeset();
-  }
-
-  /// The widget's `layout`: which sides of the box follow the text, and the sizes of the others.
-  TextLayout get textLayout => _textLayout;
-  TextLayout _textLayout;
-  set textLayout(TextLayout value) {
-    if (_textLayout == value) return;
-    _textLayout = value;
+  /// Which sides of the box follow the text.
+  TextResizing get resizing => _resizing;
+  TextResizing _resizing;
+  set resizing(TextResizing value) {
+    if (_resizing == value) return;
+    _resizing = value;
     _plan = null;
+    _groupPlans = null;
     markNeedsLayout();
   }
 
@@ -127,91 +246,313 @@ class RenderDesignText extends RenderBox {
     if (_verticalTrim == value) return;
     _verticalTrim = value;
     _plan = null;
+    _groupPlans = null;
     markNeedsLayout();
   }
 
-  /// How the text looks as a whole: its opacity.
+  /// Whether lines past the box or [maxLines] are cut off.
+  bool get truncateText => _truncateText;
+  bool _truncateText;
+  set truncateText(bool value) {
+    if (_truncateText == value) return;
+    _truncateText = value;
+    _plan = null;
+    _groupPlans = null;
+    markNeedsLayout();
+  }
+
+  /// The lines shown while [truncateText] cuts them off, in a box that follows the text; null for all.
+  int? get maxLines => _maxLines;
+  int? _maxLines;
+  set maxLines(int? value) {
+    if (_maxLines == value) return;
+    _maxLines = value;
+    _plan = null;
+    _groupPlans = null;
+    markNeedsLayout();
+  }
+
+  /// How each paragraph's words are shared between its lines.
+  TextWrapStyle get wrapStyle => _wrapStyle;
+  TextWrapStyle _wrapStyle;
+  set wrapStyle(TextWrapStyle value) {
+    if (_wrapStyle == value) return;
+    _wrapStyle = value;
+    _retypeset();
+  }
+
+  /// Whether a quote or bracket starting or, right-aligned, ending a paragraph hangs outside the box.
+  bool get hangingPunctuation => _hangingPunctuation;
+  bool _hangingPunctuation;
+  set hangingPunctuation(bool value) {
+    if (_hangingPunctuation == value) return;
+    _hangingPunctuation = value;
+    _retypeset();
+  }
+
+  /// Whether a list's markers hang outside the box.
+  bool get hangingLists => _hangingLists;
+  bool _hangingLists;
+  set hangingLists(bool value) {
+    if (_hangingLists == value) return;
+    _hangingLists = value;
+    _retypeset();
+  }
+
+  /// How the text looks as a whole: its opacity and blend mode.
   TextAppearance get appearance => _appearance;
   TextAppearance _appearance;
   set appearance(TextAppearance value) {
     if (_appearance == value) return;
     _appearance = value;
+    markNeedsCompositingBitsUpdate();
     markNeedsPaint();
+    mixingMayHaveChanged();
   }
 
   /// The fill layers, topmost first.
   List<Fill> get fill => _fill;
   List<Fill> _fill;
   set fill(List<Fill> value) {
-    if (listEquals(_fill, value)) return;
+    if (drawingFillsEqual(_fill, value)) return;
     _fill = value;
+    _keepImages();
     _replan();
+  }
+
+  @override
+  LayerBlendMode? get designBlendMode =>
+      designBlendOf(_appearance.blendMode, fill: _fill, stroke: _stroke, effects: _effects.isNotEmpty);
+
+  /// Its box, and its letters past it, as overflowing lines or tall marks reach; its stroke and effects past them.
+  @override
+  Rect get paintBounds {
+    final LaidOutText? typeset = _layout?.text;
+    final Size? box = _box;
+    final double lines = typeset == null ? 0 : math.max(0, typeset.contentHeight(_verticalTrim) - size.height);
+    final double fontSize = _typography.fontSize ?? DesignTypography.defaultFontSize;
+    Rect bounds = (Offset.zero & size).inflate(lines + (_textScaler?.scale(fontSize) ?? fontSize));
+    if (box != null && typeset != null && (typeset.mixed || _hangingLists)) {
+      bounds = bounds.expandToInclude(typeset.ink(typeset.origin(box, _verticalTrim, _verticalAlign)));
+    }
+    return bounds.inflate(strokeReach(_stroke) + _effectPlan.reach());
   }
 
   /// The stroke, or `null` for none.
   Stroke? get stroke => _stroke;
   Stroke? _stroke;
   set stroke(Stroke? value) {
-    if (_stroke == value) return;
+    if (_stroke == value && drawingFillsEqual(_stroke?.fill, value?.fill)) return;
     _stroke = value;
+    _glassMaps.forget();
+    _keepImages();
     _replan();
   }
 
-  /// The drop and inner shadows, topmost first.
+  /// The shadows, blurs, noises, textures and glass, topmost first.
   List<TextEffect> get effects => _effects;
   List<TextEffect> _effects;
   set effects(List<TextEffect> value) {
     if (listEquals(_effects, value)) return;
     _effects = value;
+    _effectPlan = EffectPlan(value, layer: .text);
+    if (backdropGlass == null) _glassMaps.forget();
     _replan();
   }
 
+  /// What [effects] draw, sorted.
+  late EffectPlan<TextEffect> _effectPlan = EffectPlan(_effects, layer: .text);
+
   void _retypeset() {
+    forgetAwaitedLayout();
+    _forgetTypeset();
+    markNeedsLayout();
+    if (backdropGlass != null) mixingMayHaveChanged();
+  }
+
+  void _forgetTypeset() {
+    _glassMaps.forget();
     _typeset?.dispose();
     _typeset = null;
+    _layout = null;
+    _planLayout = null;
     _plan = null;
-    markNeedsLayout();
+    _groupPlans = null;
+  }
+
+  @override
+  void arrivedForLayout() {
+    forgetAwaitedLayout();
+    _forgetTypeset();
+    super.arrivedForLayout();
+  }
+
+  /// A hot reload may have changed how any of it is made: its typeset, its plans and its sorted effects are made
+  /// again.
+  @override
+  void reassemble() {
+    _effectPlan = EffectPlan(_effects, layer: .text);
+    forgetAwaitedLayout();
+    _forgetTypeset();
+    super.reassemble();
   }
 
   void _replan() {
     _plan = null;
+    _groupPlans = null;
+    markNeedsCompositingBitsUpdate();
     markNeedsPaint();
+    mixingMayHaveChanged();
   }
 
-  _Typeset _currentTypeset() => _typeset ??= _Typeset(
-    text: _text,
-    fontName: _fontName,
-    fontSize: _fontSize,
-    lineHeight: _lineHeight,
-    letterSpacing: _letterSpacing,
-    align: _textAlignHorizontal,
-    // Measured with the paint of the bottom fill when it's solid, so plain text shapes only once.
-    first: switch (_fill) {
-      [..., final SolidFill bottom] => TextPaintPlan.fillPaint(bottom, Size.zero),
-      _ => TextPaintPlan.maskPaint,
-    },
-  );
+  /// Whether the paragraph holding the character at [offset] runs right to left: as it's set to, or, set to
+  /// [ParagraphDirection.auto], as its first letter that has a direction does. The keys that move a caret across go
+  /// by it.
+  bool rightToLeftAt(int offset) {
+    final List<TextParagraphStyle> styles = _currentTypeset().paragraphStyles;
+    final int paragraph = _sourceParagraphEnds.takeWhile((int end) => end <= offset).length;
+    return styles.isNotEmpty && styles[math.min(paragraph, styles.length - 1)].rightToLeft;
+  }
+
+  List<int> _sourceParagraphEnds = const <int>[];
+
+  TextTypeset _currentTypeset() {
+    if (_typeset case final TextTypeset typeset) return typeset;
+    assert(countRenderWork((RenderWorkCounts counts) => counts.textTypesets++));
+    final TypesetStyle style = TypesetStyle.of(_typography, textScaler: _textScaler);
+    final String source = _segments.isEmpty ? _text : _segments.map((StyledTextSegment s) => s.characters).join();
+    _sourceParagraphEnds = <int>[for (final TextRange ending in textParagraphBreaks(source)) ending.end];
+    return _typeset = readAwaiting<TextTypeset>(
+      () => TextTypeset(
+        fonts: _fonts,
+        text: TypesetText.cased(_text, _segments, style.textCase),
+        style: style,
+        layout: TypesetLayout(
+          paragraphs: paragraphStylesOf(
+            source,
+            _segments,
+            _paragraph,
+            lengthScale: _textScaler == null
+                ? null
+                : (StyledTextSegment? segment) => style.scale(segment?.typography?.fontSize ?? style.fontSize).factor,
+          ),
+          align: _alignment.horizontal,
+          hangingPunctuation: _hangingPunctuation,
+          hangingLists: _hangingLists,
+          wrapStyle: _wrapStyle,
+        ),
+        // Measured with the paint of the bottom fill when it's solid, so plain text shapes only once.
+        measuredWith: switch (_fill) {
+          [..., final Fill bottom] when !placesPaint(bottom) => textFillPaint(bottom, Size.zero),
+          _ => textMaskPaint,
+        },
+      ),
+    );
+  }
 
   /// The box its layout gives it, before the parent's constraints.
-  Size _ownBox() {
-    final _Typeset typeset = _currentTypeset();
-    switch (_textLayout) {
-      case AutoWidth():
-        typeset.layoutAt(null);
-        return Size(_wholeUp(typeset.width), typeset.contentHeight(_verticalTrim).roundToDouble());
-      case AutoHeight(:final width):
-        typeset.layoutAt(width);
-        return Size(width, typeset.contentHeight(_verticalTrim).roundToDouble());
-      case FixedSize(:final width, :final height):
-        typeset.layoutAt(width);
-        return Size(width, height);
+  _TextBoxLayout _boxFor(TextResizing resizing) => readAwaiting(() {
+    assert(countRenderWork((RenderWorkCounts counts) => counts.textBoxes++));
+    final TextTypeset typeset = _currentTypeset();
+    final int? maxLines = _truncateText ? _maxLines : null;
+    switch (resizing) {
+      case TextAutoWidth():
+        final LaidOutText text = typeset.layoutAt(null, maxLines: maxLines, trim: _verticalTrim, keep: _layout?.text);
+        return _TextBoxLayout(text, Size(wholePixelsUp(text.width), text.boxHeight(_verticalTrim)));
+      case TextAutoHeight(:final width):
+        final LaidOutText text = typeset.layoutAt(width, maxLines: maxLines, trim: _verticalTrim, keep: _layout?.text);
+        return _TextBoxLayout(text, Size(width, text.boxHeight(_verticalTrim)));
+      case TextFixedSize(:final width, :final height):
+        final LaidOutText text = typeset.layoutAt(
+          width,
+          maxHeight: _truncateText ? height : null,
+          trim: _verticalTrim,
+          keep: _layout?.text,
+        );
+        return _TextBoxLayout(text, Size(width, height), fixed: true);
     }
+  });
+
+  _TextBoxLayout? _layout;
+  Size? get _box => _layout?.box;
+
+  /// Where the lines sit up and down: by the text's alignment in a fixed size, its own or the one a frame stretches it
+  /// to; at the top in a box that follows the text.
+  VerticalTextAlign get _verticalAlign => _layout?.fixed == true ? _alignment.vertical : .top;
+
+  /// The geometry of the current layout. Lay out this render box before reading it.
+  DrawnText get drawn => drawnTextOf(_layout!.text, _text, _verticalTrim, _verticalAlign);
+
+  /// Reflows a box at a different tight width when its parent data requests it. A fixed box keeps its height
+  /// unless the same constraints assign a height.
+  _TextBoxLayout _layoutFor(BoxConstraints constraints) {
+    final _TextBoxLayout natural = _boxFor(_resizing);
+    if (!constraints.hasTightWidth ||
+        parentData is! UsesAssignedContentWidth ||
+        constraints.maxWidth == natural.box.width) {
+      return natural;
+    }
+    return _boxFor(switch (_resizing) {
+      TextFixedSize(:final height) => TextFixedSize(
+        width: constraints.maxWidth,
+        height: constraints.hasTightHeight ? constraints.maxHeight : height,
+      ),
+      _ => TextAutoHeight(width: constraints.maxWidth),
+    });
   }
 
-  /// An auto-width text's width: the widest line, rounded up to whole pixels.
-  static double _wholeUp(double width) => (width - 1e-4).ceilToDouble().clamp(0, double.infinity);
+  @override
+  @internal
+  double contentHeightAt(double width) {
+    if (parentData is UsesAssignedContentWidth &&
+        (_resizing is TextAutoHeight || _resizing is TextAutoWidth && width != getMaxIntrinsicWidth(double.infinity))) {
+      return getDryLayout(BoxConstraints.tightFor(width: width)).height;
+    }
+    return _keptContentHeights[width] ??= _boxFor(TextAutoHeight(width: width)).box.height;
+  }
 
-  Size? _box;
+  @override
+  @internal
+  double get contentWidth => switch (_resizing) {
+    TextAutoWidth() => getMaxIntrinsicWidth(double.infinity),
+    _ => _keptContentWidth ??= _unwrappedWidth,
+  };
+
+  double get _unwrappedWidth => _boxFor(TextResizing.autoWidth).box.width;
+
+  /// The content measurements the box protocol keeps no answer for, kept until this is to be laid out anew: a parent
+  /// asks them of every text it holds each time one of them changes.
+  double? _keptContentWidth;
+  final Map<double, double> _keptContentHeights = <double, double>{};
+
+  @override
+  void markNeedsLayout() {
+    _keptContentWidth = null;
+    _keptContentHeights.clear();
+    super.markNeedsLayout();
+  }
+
+  @override
+  @internal
+  bool get reflowsAtWidth => _resizing is! TextFixedSize;
+
+  /// Its first line's baseline from its top, as an auto layout lines texts up by.
+  @override
+  double? computeDistanceToActualBaseline(TextBaseline baseline) => _baselineOf(_layout!, size, baseline);
+
+  double? _baselineOf(_TextBoxLayout layout, Size box, TextBaseline baseline) {
+    final VerticalTextAlign align = layout.fixed ? _alignment.vertical : .top;
+    final double? alphabetic = drawnTextOf(layout.text, _text, _verticalTrim, align).linesIn(box).firstOrNull?.baseline;
+    if (alphabetic == null || baseline == .alphabetic) return alphabetic;
+    final ui.Paragraph measure = layout.text.measure;
+    return alphabetic + (measure.ideographicBaseline - measure.alphabeticBaseline);
+  }
+
+  @override
+  double? computeDryBaseline(BoxConstraints constraints, TextBaseline baseline) {
+    final _TextBoxLayout layout = _layoutFor(constraints);
+    return _baselineOf(layout, constraints.constrain(layout.box), baseline);
+  }
 
   @override
   double computeMinIntrinsicWidth(double height) => _intrinsicWidth();
@@ -219,119 +560,382 @@ class RenderDesignText extends RenderBox {
   @override
   double computeMaxIntrinsicWidth(double height) => _intrinsicWidth();
 
-  double _intrinsicWidth() => switch (_textLayout) {
-    AutoWidth() => _ownBox().width,
-    AutoHeight(:final width) || FixedSize(:final width) => width,
+  double _intrinsicWidth() => switch (_resizing) {
+    TextAutoWidth() => _unwrappedWidth,
+    TextAutoHeight(:final width) || TextFixedSize(:final width) => width,
   };
 
   @override
-  double computeMinIntrinsicHeight(double width) => _ownBox().height;
+  double computeMinIntrinsicHeight(double width) => _boxFor(_resizing).box.height;
 
   @override
-  double computeMaxIntrinsicHeight(double width) => _ownBox().height;
+  double computeMaxIntrinsicHeight(double width) => _boxFor(_resizing).box.height;
 
+  /// Its size by [constraints].
   @override
-  Size computeDryLayout(covariant BoxConstraints constraints) => constraints.constrain(_ownBox());
+  Size computeDryLayout(covariant BoxConstraints constraints) => constraints.constrain(_layoutFor(constraints).box);
 
   @override
   void performLayout() {
-    final Size box = _ownBox();
-    if (box != _box) _plan = null;
-    _box = box;
-    size = constraints.constrain(box);
-    assert(() {
-      final String? problem = _typeset!.problem;
-      if (problem != null && problem != _reported) {
-        _reported = problem;
-        FlutterError.reportError(
-          FlutterErrorDetails(
-            exception: FlutterError(problem),
-            library: 'design_widgets',
-            context: ErrorDescription('while laying out DesignText “$_text”'),
-          ),
-        );
-      }
-      return true;
-    }());
+    assert(countRenderWork((RenderWorkCounts counts) => counts.textLayouts++));
+    for (final RenderPatternSource child in _patternChildren) {
+      child.layout(const BoxConstraints());
+    }
+    final _TextBoxLayout layout = _layoutFor(constraints);
+    if (!identical(layout.text, _layout?.text) || layout.box != _box) _glassMaps.forget();
+    if (layout.box != _box) {
+      _images.forgetGeometry();
+      _plan = null;
+      _groupPlans = null;
+    }
+    _layout = layout;
+    size = constraints.constrain(layout.box);
+    _segmentBoxes = null;
+    if (_hasLinks) markNeedsSemanticsUpdate();
+    assert(_reportFontProblem('laying out'));
   }
+
+  bool _reportFontProblem(String operation) {
+    final String? problem = _typeset!.problem;
+    if (problem != null && problem != _reported) {
+      _reported = problem;
+      _reportFontError(problem, operation);
+    }
+    for (final String segment in _typeset!.missingSegments) {
+      if (segment != problem && _reportedSegments.add(segment)) _reportFontError(segment, operation);
+    }
+    return true;
+  }
+
+  void _reportFontError(String problem, String operation) => FlutterError.reportError(
+    FlutterErrorDetails(
+      exception: FlutterError(problem),
+      library: 'design_widgets',
+      context: ErrorDescription('while $operation DesignText “$_text”'),
+    ),
+  );
 
   String? _reported;
-
-  /// Where the letters go in [box], with the style and width they're laid out at (infinite for left-aligned
-  /// auto-width lines) and the first baseline's depth, so other text laid out with it lies exactly over them.
-  ({Offset origin, TextStyle style, double width, double baseline}) placementIn(Size box) {
-    final _Typeset typeset = _currentTypeset();
-    final Offset origin = typeset.origin(box, _verticalTrim, _textLayout);
-    return (
-      origin: origin,
-      style: typeset.textStyle,
-      width: typeset._layoutWidth!,
-      baseline: origin.dy + typeset._firstBaseline,
-    );
-  }
-
-  /// Where the letters are drawn in the box, once painted.
-  @visibleForTesting
-  Offset? get debugTextOrigin => _plan?.at;
-
-  /// How far below the box's top the first baseline is laid out, once painted; drawn, it snaps to whole pixels.
-  @visibleForTesting
-  double? get debugTextBaseline => _plan == null ? null : _plan!.at.dy + _typeset!._firstBaseline;
-
-  /// A paragraph of the letters as they are laid out, once laid out.
-  @visibleForTesting
-  ui.Paragraph? get debugParagraph => _typeset?._measure;
-
-  /// The distance between baselines, in logical pixels, once laid out.
-  @visibleForTesting
-  double? get debugLineHeight => _typeset?.lineHeight;
+  final Set<String> _reportedSegments = <String>{};
 
   @override
   bool hitTestSelf(Offset position) => true;
 
+  bool get _hasLinks =>
+      _onLinkTap != null && _segments.any((StyledTextSegment s) => s.hyperlink != null && s.characters.isNotEmpty);
+
+  List<List<Rect>>? _segmentBoxes;
+
+  List<List<Rect>> _boxesBySegment() {
+    if (_segmentBoxes case final List<List<Rect>> boxes) return boxes;
+    final LaidOutText typeset = _layout!.text;
+    final Offset origin = typeset.origin(_box!, _verticalTrim, _verticalAlign);
+    final Rect hitArea = Offset.zero & size;
+    final List<List<Rect>> boxes = <List<Rect>>[];
+    int offset = 0;
+    for (final StyledTextSegment segment in _segments) {
+      final int end = offset + segment.characters.length;
+      boxes.add(<Rect>[
+        for (final Rect box in typeset.shownBoxesOf(offset, end))
+          if (box.shift(origin).intersect(hitArea) case final Rect clipped when !clipped.isEmpty) clipped,
+      ]);
+      offset = end;
+    }
+    return _segmentBoxes = boxes;
+  }
+
+  int? _linkAt(Offset position) {
+    if (!_hasLinks) return null;
+    final List<List<Rect>> boxes = _boxesBySegment();
+    for (final (int index, StyledTextSegment segment) in _segments.indexed) {
+      if (segment.hyperlink != null && boxes[index].any((Rect box) => box.contains(position))) return index;
+    }
+    return null;
+  }
+
+  TapGestureRecognizer? _linkRecognizer;
+  int? _pressedLink;
+
+  @override
+  void handleEvent(PointerEvent event, covariant BoxHitTestEntry entry) {
+    if (event is! PointerDownEvent || _linkAt(event.localPosition) == null) return;
+    final TapGestureRecognizer recognizer = _linkRecognizer ??= TapGestureRecognizer(debugOwner: this)
+      ..onTapDown = (TapDownDetails details) {
+        _pressedLink = _linkAt(details.localPosition);
+      }
+      ..onTapUp = (TapUpDetails details) {
+        final int? pressed = _pressedLink;
+        _pressedLink = null;
+        if (pressed != null && pressed == _linkAt(details.localPosition)) {
+          _onLinkTap?.call(_segments[pressed].hyperlink!);
+        }
+      }
+      ..onTapCancel = () {
+        _pressedLink = null;
+      };
+    recognizer.addPointer(event);
+  }
+
   TextPaintPlan _currentPlan() {
-    final TextPaintPlan? plan = _plan;
-    if (plan != null) return plan;
-    final _Typeset typeset = _typeset!;
+    final LaidOutText typeset = _layout!.text;
+    if (_plan case final TextPaintPlan plan when identical(_planLayout, typeset)) return plan;
+    _planLayout = typeset;
+    _groupPlans = null;
     final Size box = _box!;
-    final Offset at = typeset.origin(box, _verticalTrim, _textLayout);
+    final Offset at = typeset.origin(box, _verticalTrim, _verticalAlign);
     typeset.sweep();
-    return _plan = TextPaintPlan(
-      box: box,
-      at: at,
-      ink: typeset.ink(at),
-      fill: _fill,
-      stroke: _stroke,
-      effects: _effects,
+    return _plan = readAwaiting<TextPaintPlan>(() => _planFor(typeset, at));
+  }
+
+  TextPaintPlan _planFor(LaidOutText typeset, Offset at, {List<Fill>? fill, Set<int>? runs}) {
+    final List<Fill> fills = fill ?? _fill;
+    late final LaidOutTextGlyphs all = typeset.drawingAt(at.dy);
+    late final LaidOutTextGlyphs range = runs == null ? all : typeset.only(runs, top: at.dy);
+    Rect? bounds(LaidOutTextGlyphs glyphs, {Stroke? uncutStroke}) {
+      final Rect bounds = glyphs.patternBounds(uncutStroke: uncutStroke);
+      return bounds.isEmpty ? null : bounds;
+    }
+
+    final Stroke? stroke = _stroke;
+    return _patterns.withTextInk(
+      () => TextPaintPlan(
+        box: _box!,
+        at: at,
+        ink: typeset.ink(at),
+        decorationColors: typeset.decorationColors(runs),
+        fill: fills,
+        stroke: _stroke,
+        effects: _effects,
+        pixel: _pixel,
+      ),
+      fill: fills.any((Fill paint) => paint is PatternFill) ? bounds(range) : null,
+      stroke: stroke != null && stroke.fill.any((Fill paint) => paint is PatternFill)
+          ? bounds(
+              all,
+              uncutStroke: stroke.copyWith(
+                position: .center,
+                weight: stroke.position == .center ? stroke.weight : 2 * stroke.weight,
+                clear: const <StrokeField>{.sides},
+              ),
+            )
+          : null,
     );
   }
 
   @override
-  void paint(PaintingContext context, Offset offset) {
-    final TextPaintPlan plan = _currentPlan();
-    final _Typeset typeset = _typeset!;
-    plan.paint(context.canvas, typeset, offset, opacity: _appearance.opacity / 100);
+  void arrivedForPaint() {
+    _images.discardReplaced();
+    _plan = null;
+    _groupPlans = null;
+    super.arrivedForPaint();
+  }
+
+  /// How long a screen pixel is here when a paint, dash pattern or effect uses it.
+  double _pixel = 1;
+
+  /// How the shadows and blurs are drawn.
+  BlurQuality get blurDrawing => _blurDrawing;
+  BlurQuality _blurDrawing = .screen;
+  set blurDrawing(BlurQuality value) {
+    if (_blurDrawing == value) return;
+    _blurDrawing = value;
+    markNeedsPaint();
+  }
+
+  @override
+  @internal
+  bool get drawsBackgroundBlur => _appearance.opacity > 0 && _effectPlan.backgroundBlur != null;
+
+  @override
+  @protected
+  Glass? get backdropGlass => _effectPlan.glass;
+
+  @override
+  @internal
+  bool get drawsGlass =>
+      _appearance.opacity > 0 &&
+      backdropGlass != null &&
+      _text.trim().isNotEmpty &&
+      textRunsDrawGlass(_segments, _typography.fontSize ?? DesignTypography.defaultFontSize, _fill, _stroke);
+
+  @override
+  double get backdropReach =>
+      drawsGlass && _box != null ? heightMapGlassReach(backdropGlass!, screenPixelOf(this), _box!) : 0;
+
+  @override
+  void paint(PaintingContext context, Offset offset) =>
+      _images.within(() => _patterns.within(() => paintAwaiting(context, offset, _paint), mounted: firstChild != null));
+
+  void _paint(PaintingContext context, Offset offset) {
+    mixingPainted();
+    final bool samplesPictures =
+        _fill.any(isVisibleImage) ||
+        _stroke?.fill.any(isVisibleImage) == true ||
+        _segments.any((StyledTextSegment segment) => segment.fill?.any(isVisibleImage) == true);
+    if (samplesPictures && _images.sampleAt(this)) {
+      _plan = null;
+      _groupPlans = null;
+    }
+    final BlurPass pass = BlurPass.at(this, _blurDrawing);
+    final bool pixelBound =
+        firstChild != null ||
+        seamed(_fill) ||
+        seamed(_stroke?.fill ?? const <Fill>[]) ||
+        (_stroke?.drawnSettings.dashes.isNotEmpty ?? false) ||
+        _effectPlan.samplesScreenPixels ||
+        drawsGlass;
+    final double pixel = pixelBound ? screenPixelOf(this) : 1;
+    final bool patternChanged = firstChild != null && _patterns.prepare(context, pixel, _paints(), _patternChildren);
+    if (pixel != _pixel || patternChanged) {
+      _pixel = pixel;
+      _plan = null;
+      _groupPlans = null;
+    }
+    final LaidOutText typeset = _layout!.text;
+    _paintText(context, offset, _currentPlan(), typeset, pass);
     typeset.swept();
+    assert(_reportFontProblem('painting'));
     assert(() {
-      if (typeset.problem != null) {
+      if (_typeset!.problem != null) {
         context.canvas.drawRect(offset & size, ui.Paint()..color = const ui.Color(0x99FF0000));
       }
       return true;
     }());
   }
 
+  void _paintText(PaintingContext context, Offset offset, TextPaintPlan plan, LaidOutText typeset, BlurPass pass) {
+    final List<TextFillGroup>? groups = typeset.fillGroups();
+    final BackdropEffects omitted = omittedBackdropEffectsIn(context);
+    final BackdropPainter? below = omitted.keeping(.backgroundBlur) == .none
+        ? handedBackdrops?.omitting(.backgroundBlur)
+        : null;
+    final BackdropPainter? glassBelow = drawsGlass && omitted.keeping(.glass) == .none
+        ? handedBackdrops?.omitting(.glass)
+        : null;
+    final Matrix4? transform = glassBelow == null ? null : getTransformTo(null);
+    ui.Offset? shadowOrigin;
+    ui.Offset readTextureOrigin() => shadowOrigin ??= textureOriginOf(this, offset);
+    if (groups == null) {
+      plan.paint(
+        context.canvas,
+        typeset.drawingAt(plan.at.dy),
+        offset,
+        opacity: _appearance.opacity / 100,
+        blendMode: _appearance.blendMode,
+        pass: pass,
+        below: below,
+        glassBelow: glassBelow,
+        glassTransform: transform,
+        glassHeightMaps: _glassMaps,
+        textureOrigin: readTextureOrigin,
+      );
+    } else {
+      final Set<int> filledRuns = <int>{
+        if (glassBelow != null && below != null && _effectPlan.backgroundBlur != null)
+          for (final TextFillGroup(:runs, :fill) in groups)
+            if ((fill ?? _fill).any(showsForPaint)) ...runs,
+      };
+      bool first = true;
+      for (final (TextPaintPlan group, TextGlyphs glyphs) in _groupPlans ??= <(TextPaintPlan, TextGlyphs)>[
+        for (final TextFillGroup(:Set<int> runs, :List<Fill>? fill) in groups)
+          (_planFor(typeset, plan.at, fill: fill, runs: runs), typeset.only(runs, top: plan.at.dy)),
+      ]) {
+        group.paint(
+          context.canvas,
+          glyphs,
+          offset,
+          opacity: _appearance.opacity / 100,
+          blendMode: _appearance.blendMode,
+          pass: pass,
+          below: first || glassBelow == null ? below : null,
+          glassBelow: first ? glassBelow : null,
+          glassTransform: transform,
+          glassHeightMaps: _glassMaps,
+          glassGlyphs: first && glassBelow != null
+              ? (
+                  coverage: typeset.drawingAt(plan.at.dy),
+                  filled: filledRuns.isEmpty ? null : typeset.only(filledRuns, top: plan.at.dy),
+                )
+              : null,
+          textureOrigin: readTextureOrigin,
+        );
+        first = false;
+      }
+    }
+  }
+
   @override
   void describeSemanticsConfiguration(SemanticsConfiguration config) {
     super.describeSemanticsConfiguration(config);
+    if (_hasLinks) {
+      config
+        ..isSemanticBoundary = true
+        ..explicitChildNodes = true;
+    }
     config
-      ..label = _text
-      ..textDirection = TextDirection.ltr;
+      ..label = _semanticsLabel ?? (_hasLinks ? '' : _text)
+      ..textDirection = rightToLeftAt(0) ? TextDirection.rtl : TextDirection.ltr;
+  }
+
+  Map<int, SemanticsNode> _segmentNodes = <int, SemanticsNode>{};
+
+  @override
+  void assembleSemanticsNode(SemanticsNode node, SemanticsConfiguration config, Iterable<SemanticsNode> children) {
+    if (!_hasLinks) {
+      _segmentNodes.clear();
+      super.assembleSemanticsNode(node, config, children);
+      return;
+    }
+    final List<List<Rect>> boxes = _boxesBySegment();
+    final Map<int, SemanticsNode> updated = <int, SemanticsNode>{};
+    int offset = 0;
+    for (final (int index, StyledTextSegment segment) in _segments.indexed) {
+      final int start = offset;
+      offset += segment.characters.length;
+      final String? url = segment.hyperlink;
+      if (boxes[index].isEmpty || url == null && _semanticsLabel != null) continue;
+      final SemanticsConfiguration segmentConfig = SemanticsConfiguration()
+        ..label = segment.characters
+        ..textDirection = rightToLeftAt(start) ? TextDirection.rtl : TextDirection.ltr
+        ..sortKey = OrdinalSortKey(index.toDouble());
+      if (url != null) {
+        segmentConfig
+          ..isLink = true
+          ..linkUrl = Uri.tryParse(url)
+          ..onTap = () => _onLinkTap?.call(url);
+      }
+      updated[index] = (_segmentNodes[index] ?? SemanticsNode())
+        ..rect = boxes[index].reduce((Rect a, Rect b) => a.expandToInclude(b))
+        ..updateWith(config: segmentConfig);
+    }
+    _segmentNodes = updated;
+    node.updateWith(config: config, childrenInInversePaintOrder: updated.values.toList());
+  }
+
+  @override
+  void clearSemantics() {
+    super.clearSemantics();
+    _segmentNodes.clear();
+  }
+
+  @override
+  void detach() {
+    _glassMaps.forget();
+    if (_images.holdsPictures) {
+      _plan = null;
+      _groupPlans = null;
+      _images.clear();
+    }
+    super.detach();
   }
 
   @override
   void dispose() {
+    _glassMaps.forget();
+    _linkRecognizer?.dispose();
     _typeset?.dispose();
     _typeset = null;
+    _images.clear();
     super.dispose();
   }
 
@@ -339,13 +943,22 @@ class RenderDesignText extends RenderBox {
   void debugFillProperties(DiagnosticPropertiesBuilder properties) {
     super.debugFillProperties(properties);
     properties.add(StringProperty('text', _text));
-    properties.add(DiagnosticsProperty<FontName>('fontName', _fontName));
-    properties.add(DoubleProperty('fontSize', _fontSize));
-    properties.add(DiagnosticsProperty<LineHeight>('lineHeight', _lineHeight));
-    properties.add(DiagnosticsProperty<LetterSpacing>('letterSpacing', _letterSpacing));
-    properties.add(EnumProperty<HorizontalTextAlign>('textAlignHorizontal', _textAlignHorizontal));
-    properties.add(DiagnosticsProperty<TextLayout>('layout', _textLayout));
+    properties.add(IterableProperty<StyledTextSegment>('segments', _segments));
+    properties.add(DiagnosticsProperty<FontRegistry>('fonts', _fonts));
+    properties.add(DiagnosticsProperty<DesignTypography>('typography', _typography));
+    properties.add(DiagnosticsProperty<DesignParagraph>('paragraph', _paragraph));
+    properties.add(DiagnosticsProperty<TextAlignment>('alignment', _alignment));
+    properties.add(DiagnosticsProperty<TextResizing>('resizing', _resizing));
     properties.add(EnumProperty<VerticalTrim>('verticalTrim', _verticalTrim));
+    properties.add(FlagProperty('truncateText', value: _truncateText, ifTrue: 'truncating text'));
+    properties.add(IntProperty('maxLines', _maxLines));
+    properties.add(EnumProperty<TextWrapStyle>('wrapStyle', _wrapStyle));
+    properties.add(FlagProperty('hangingPunctuation', value: _hangingPunctuation, ifTrue: 'hanging punctuation'));
+    properties.add(FlagProperty('hangingLists', value: _hangingLists, ifTrue: 'hanging lists'));
+    properties.add(EnumProperty<BlurQuality>('blurDrawing', _blurDrawing));
+    properties.add(DiagnosticsProperty<TextScaler>('textScaler', _textScaler, defaultValue: null));
+    properties.add(StringProperty('semanticsLabel', _semanticsLabel, defaultValue: null));
+    properties.add(ObjectFlagProperty<ValueChanged<String>?>.has('onLinkTap', _onLinkTap));
     properties.add(DiagnosticsProperty<TextAppearance>('appearance', _appearance));
     properties.add(IterableProperty<Fill>('fill', _fill));
     properties.add(DiagnosticsProperty<Stroke>('stroke', _stroke, defaultValue: null));
@@ -353,381 +966,10 @@ class RenderDesignText extends RenderBox {
   }
 }
 
-/// A text shaped in its font: one paragraph per paint, all laid out alike, and the measures of their lines.
-final class _Typeset implements TextGlyphs {
-  factory _Typeset({
-    required String text,
-    required FontName fontName,
-    required double fontSize,
-    required LineHeight lineHeight,
-    required LetterSpacing letterSpacing,
-    required HorizontalTextAlign align,
-    required (Object, ui.Paint) first,
-  }) {
-    final LoadedFont? font = DesignFonts.of(fontName);
-    final String? problem = font == null || !font.isPickable ? DesignFonts.problemWith(fontName) : null;
-    final _Measures measures = font == null ? _missing(fontName, fontSize) : _measures(font, fontSize);
-    return _Typeset._(
-      text,
-      fontSize,
-      problem,
-      measures.ascent,
-      measures.descent,
-      measures.capHeight,
-      switch (lineHeight) {
-        AutoLineHeight() => measures.auto,
-        PixelLineHeight(:final value) => value,
-        // Rounded to whole pixels, as Auto is.
-        PercentLineHeight(:final value) => (fontSize * value / 100).roundToDouble(),
-      },
-      letterSpacing.at(fontSize),
-      measures.family,
-      measures.weight,
-      measures.style,
-      align,
-      first,
-    );
-  }
+final class _TextBoxLayout {
+  const _TextBoxLayout(this.text, this.box, {this.fixed = false});
 
-  _Typeset._(
-    this._text,
-    this._fontSize,
-    this.problem,
-    this._ascent,
-    this._descent,
-    this._capHeight,
-    this.lineHeight,
-    this._letterSpacing,
-    this._family,
-    this._weight,
-    this._style,
-    HorizontalTextAlign align,
-    (Object, ui.Paint) first,
-  ) : _paragraphStyle = _styles[align.index],
-      _alignment = switch (align) {
-        .left => 0,
-        .center => 0.5,
-        .right => 1,
-      },
-      _measureKey = first.$1 {
-    _measure = _build(_text, first.$2);
-    _drawn[_measureKey] = <ui.Paragraph>[_measure];
-  }
-
-  final String _text;
-  final double _fontSize;
-
-  /// Why the font can't be drawn as named, or `null` when it can.
-  final String? problem;
-
-  final double _ascent;
-  final double _descent;
-  final double _capHeight;
-  final String _family;
-  final FontWeight _weight;
-  final FontStyle _style;
-  final double _alignment;
-  final ui.ParagraphStyle _paragraphStyle;
-
-  /// The distance between baselines, in logical pixels.
-  final double lineHeight;
-
-  /// The letter spacing, in logical pixels. The engine adds it after a line's last letter too; [layoutAt] and
-  /// [origin] take that out.
-  final double _letterSpacing;
-
-  /// One paragraph style per alignment, shared by every text.
-  static final List<ui.ParagraphStyle> _styles = <ui.ParagraphStyle>[
-    for (final HorizontalTextAlign align in HorizontalTextAlign.values)
-      ui.ParagraphStyle(textAlign: align.textAlign, textDirection: TextDirection.ltr),
-  ];
-
-  /// The line breaks that end a line's own text.
-  static final RegExp _lineEnd = RegExp('[\n\r\u2028]+\$');
-
-  /// What a style's name may put between its words, as `Semi Bold`, `Semi_Bold` or `Semi-Bold`.
-  static final RegExp _wordBreaks = RegExp('[ _-]');
-
-  /// [font]'s measures at [fontSize]; Auto is its own line height, rounded to whole pixels.
-  static _Measures _measures(LoadedFont font, double fontSize) {
-    final double em = fontSize / font.file.unitsPerEm;
-    return (
-      ascent: font.file.ascender * em,
-      descent: font.file.descender * em,
-      capHeight: font.file.capHeight * em,
-      auto: ((font.file.ascender + font.file.descender + font.file.lineGap) * em).roundToDouble(),
-      family: font.flutterFamily,
-      weight: font.weight,
-      style: font.style,
-    );
-  }
-
-  /// A missing font's likely measures: the named family, if Flutter has one, with the weight its style suggests.
-  static _Measures _missing(FontName name, double fontSize) {
-    final (FontWeight weight, FontStyle style) = _guess(name.style);
-    return (
-      ascent: fontSize * 0.8,
-      descent: fontSize * 0.2,
-      capHeight: fontSize * 0.7,
-      auto: (fontSize * 1.2).roundToDouble(),
-      family: name.family,
-      weight: weight,
-      style: style,
-    );
-  }
-
-  /// Each paint's letters: the whole text in one paragraph, or line by line when [_lineStarts] is set.
-  Map<Object, List<ui.Paragraph>> _drawn = <Object, List<ui.Paragraph>>{};
-  Object _measureKey;
-
-  /// The whole text laid out, measured, and drawn as well while lines aren't drawn apart.
-  late ui.Paragraph _measure;
-
-  /// The paragraphs the new plan draws, while its first paint sorts out the old ones.
-  Map<Object, List<ui.Paragraph>>? _kept;
-
-  /// Where each line starts when lines are drawn apart: the text engine spaces lines by whole pixels, the line height
-  /// may not be whole.
-  List<int>? _lineStarts;
-
-  /// The width every paragraph is laid out at; `null` until the first layout.
-  double? _layoutWidth;
-
-  /// The widest line's letters, without the spacing after the last one, or the fixed width.
-  double get width => _width!;
-  double? _width;
-
-  /// The widest line as the engine measures it, with the spacing after its last letter.
-  double? _widest;
-
-  /// The lines, and the first one's baseline, of the measuring paragraph's layout.
-  int _lines = 1;
-  double _firstBaseline = 0;
-
-  /// As TextPainter does: unbounded to find the widest line, then at it, so alignment has a width to work in.
-  double _widestLine() {
-    _measure.layout(const ui.ParagraphConstraints(width: double.infinity));
-    _layoutWidth = double.infinity;
-    _measured();
-    return _measure.maxIntrinsicWidth;
-  }
-
-  ui.Paragraph _build(String text, ui.Paint paint) {
-    final ui.ParagraphBuilder builder = ui.ParagraphBuilder(_paragraphStyle)
-      ..pushStyle(
-        ui.TextStyle(
-          foreground: paint,
-          fontFamily: _family,
-          fontSize: _fontSize,
-          fontWeight: _weight,
-          fontStyle: _style,
-          height: _fontSize == 0 ? null : lineHeight / _fontSize,
-          letterSpacing: _letterSpacing,
-          leadingDistribution: TextLeadingDistribution.even,
-        ),
-      )
-      ..addText(text);
-    final ui.Paragraph paragraph = builder.build();
-    final double? width = _layoutWidth;
-    if (width != null) paragraph.layout(ui.ParagraphConstraints(width: width));
-    return paragraph;
-  }
-
-  List<ui.Paragraph> _letters(ui.Paint paint) {
-    final List<int>? starts = _lineStarts;
-    if (starts == null) return <ui.Paragraph>[_build(_text, paint)];
-    return <ui.Paragraph>[
-      for (int i = 0; i < starts.length; i++)
-        _build(
-          _text.substring(starts[i], i + 1 < starts.length ? starts[i + 1] : _text.length).replaceFirst(_lineEnd, ''),
-          paint,
-        ),
-    ];
-  }
-
-  /// Lays every paragraph out at [fixedWidth], or at its widest line when `null`.
-  void layoutAt(double? fixedWidth) {
-    final double widest = fixedWidth ?? (_widest ??= _widestLine());
-    _width = fixedWidth ?? widest - _letterSpacing;
-    // Left-aligned lines need no width (unbounded, as TextPainter). A fixed width adds back the trailing spacing the
-    // engine counts in, plus a hair, so a line that just fits neither breaks nor fills it; [origin] aligns the lines.
-    final double layoutWidth = switch (fixedWidth) {
-      null when _alignment == 0 => double.infinity,
-      null => widest + (_letterSpacing != 0 ? 1 : 0),
-      _ => math.max(0, fixedWidth + _letterSpacing + (_letterSpacing != 0 ? 1e-3 : 0)),
-    };
-    if (layoutWidth == _layoutWidth) return;
-    _layoutWidth = layoutWidth;
-    _measure.layout(ui.ParagraphConstraints(width: layoutWidth));
-    if (_measured()) return;
-    for (final List<ui.Paragraph> letters in _drawn.values) {
-      for (final ui.Paragraph paragraph in letters) {
-        if (!identical(paragraph, _measure)) paragraph.layout(ui.ParagraphConstraints(width: layoutWidth));
-      }
-    }
-  }
-
-  /// Reads the measuring paragraph's lines, and forgets what was drawn when they broke elsewhere; returns whether
-  /// it forgot.
-  bool _measured() {
-    final int lines = _measure.numberOfLines;
-    _lines = lines < 1 ? 1 : lines;
-    // The engine draws the first baseline at the alphabetic one rounded to whole pixels; the canvas rounds the
-    // paragraph's position too, so drawing this far above lands on the baseline rounded once.
-    _firstBaseline = _measure.alphabeticBaseline.roundToDouble();
-    final List<int>? starts = _lines > 1 && (lineHeight - lineHeight.roundToDouble()).abs() > 1e-3
-        ? _startsOfLines()
-        : null;
-    if (listEquals(starts, _lineStarts)) return false;
-    _forgetDrawn();
-    _lineStarts = starts;
-    return true;
-  }
-
-  List<int> _startsOfLines() {
-    final List<int> starts = <int>[0];
-    int line = 0;
-    for (int i = 0; i < _text.length; i++) {
-      final int? at = _measure.getLineNumberAt(i);
-      if (at != null && at > line) {
-        line = at;
-        starts.add(i);
-      }
-    }
-    return starts;
-  }
-
-  /// From the box's top to the last line's end: its baseline when trimmed to cap height.
-  double contentHeight(VerticalTrim trim) => switch (trim) {
-    .standard => _lines * lineHeight,
-    .capHeightToBaseline => (_lines - 1) * lineHeight + _capHeight,
-  };
-
-  /// Where the paragraphs are drawn in a [box] so the first baseline sits where the line height and trim put it.
-  Offset origin(Size box, VerticalTrim trim, TextLayout layout) {
-    final double content = contentHeight(trim);
-    final double top = switch (layout) {
-      FixedSize(verticalAlign: .center) => (box.height - content) / 2,
-      FixedSize(verticalAlign: .bottom) => box.height - content,
-      _ => 0,
-    };
-    // Each line's leading splits evenly around the font's ascent and descent.
-    final double baseline = switch (trim) {
-      .standard => lineHeight / 2 + (_ascent - _descent) / 2,
-      .capHeightToBaseline => _capHeight,
-    };
-    // Each line aligns by its letters, without the spacing after the last one, which the engine counts in. It starts
-    // left-aligned lines half a spacing in.
-    final double x = _alignment == 0 ? -_letterSpacing / 2 : _alignment * (box.width - _layoutWidth! + _letterSpacing);
-    return Offset(x, top + baseline - _firstBaseline);
-  }
-
-  /// The style that lays the letters out as this does.
-  TextStyle get textStyle => TextStyle(
-    fontFamily: _family,
-    fontSize: _fontSize,
-    fontWeight: _weight,
-    fontStyle: _style,
-    height: _fontSize == 0 ? null : lineHeight / _fontSize,
-    letterSpacing: _letterSpacing,
-    leadingDistribution: TextLeadingDistribution.even,
-  );
-
-  /// Where the letters' ink can reach when drawn at [at].
-  Rect ink(Offset at) => (at & Size(width, _lines * lineHeight)).inflate(_fontSize / 2);
-
-  @override
-  void draw(ui.Canvas canvas, Object key, ui.Paint paint, ui.Offset at) {
-    final List<ui.Paragraph> letters = _drawn[key] ??= _letters(paint);
-    _kept?[key] = letters;
-    if (_lineStarts == null) {
-      canvas.drawParagraph(letters.single, at);
-      return;
-    }
-    // Each line's paragraph has the first line's baseline; one line height apart.
-    for (int i = 0; i < letters.length; i++) {
-      canvas.drawParagraph(letters[i], at.translate(0, i * lineHeight));
-    }
-  }
-
-  /// Whether a plan has painted with these paragraphs; until then there is nothing old to let go of.
-  bool _painted = false;
-
-  /// Starts keeping only the paragraphs the next paint draws.
-  void sweep() {
-    if (_painted) _kept = <Object, List<ui.Paragraph>>{};
-    _painted = true;
-  }
-
-  /// Lets go of the paragraphs the last paint didn't draw.
-  void swept() {
-    final Map<Object, List<ui.Paragraph>>? kept = _kept;
-    if (kept == null) return;
-    _kept = null;
-    for (final MapEntry<Object, List<ui.Paragraph>> e in _drawn.entries) {
-      if (!kept.containsKey(e.key)) _dispose(e.value);
-    }
-    _drawn = kept;
-    if (_lineStarts == null && !kept.containsKey(_measureKey) && kept.isNotEmpty) {
-      // Every paragraph is laid out alike, so any drawn one measures as well.
-      _measure.dispose();
-      _measureKey = kept.keys.first;
-      _measure = kept.values.first.single;
-    }
-  }
-
-  void _forgetDrawn() {
-    for (final List<ui.Paragraph> letters in _drawn.values) {
-      _dispose(letters);
-    }
-    _drawn = <Object, List<ui.Paragraph>>{};
-  }
-
-  /// Disposes [letters], all but the measuring paragraph.
-  void _dispose(List<ui.Paragraph> letters) {
-    for (final ui.Paragraph paragraph in letters) {
-      if (!identical(paragraph, _measure)) paragraph.dispose();
-    }
-  }
-
-  void dispose() {
-    final Set<ui.Paragraph> all = Set<ui.Paragraph>.identity()
-      ..add(_measure)
-      ..addAll(_drawn.values.expand((List<ui.Paragraph> letters) => letters))
-      ..addAll(_kept?.values.expand((List<ui.Paragraph> letters) => letters) ?? const <ui.Paragraph>[]);
-    for (final ui.Paragraph paragraph in all) {
-      paragraph.dispose();
-    }
-    _drawn = <Object, List<ui.Paragraph>>{};
-    _kept = null;
-  }
-
-  /// The weight and slant a style's name suggests, as `Semi Bold Italic`.
-  static (FontWeight, FontStyle) _guess(String style) {
-    final String name = style.toLowerCase().replaceAll(_wordBreaks, '');
-    final int weight = switch (name) {
-      _ when name.contains('thin') || name.contains('hairline') => 100,
-      _ when name.contains('extralight') || name.contains('ultralight') => 200,
-      _ when name.contains('light') => 300,
-      _ when name.contains('medium') => 500,
-      _ when name.contains('semibold') || name.contains('demibold') => 600,
-      _ when name.contains('extrabold') || name.contains('ultrabold') => 800,
-      _ when name.contains('bold') => 700,
-      _ when name.contains('black') || name.contains('heavy') => 900,
-      _ => 400,
-    };
-    final bool italic = name.contains('italic') || name.contains('oblique');
-    return (FontWeight(weight), italic ? FontStyle.italic : FontStyle.normal);
-  }
+  final LaidOutText text;
+  final Size box;
+  final bool fixed;
 }
-
-/// A font's vertical measures at a size, in logical pixels, and how Flutter picks it.
-typedef _Measures = ({
-  double ascent,
-  double descent,
-  double capHeight,
-  double auto,
-  String family,
-  FontWeight weight,
-  FontStyle style,
-});

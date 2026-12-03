@@ -1,10 +1,10 @@
 name: design_widgets_example
 description: "Example app for design_widgets, showing its design layers with their fills, strokes and effects."
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+1
 
 environment:
-  sdk: ^3.13.4
+  sdk: ^3.13.7
 
 dependencies:
   flutter:
@@ -18,6 +18,12 @@ dev_dependencies:
   flutter_lints: ^6.0.0
 
 flutter:
+  config:
+    enable-swift-package-manager: true
+
+  assets:
+    - assets/image_fill.png
+
   # Roboto, under the Apache License 2.0: see fonts/Roboto_LICENSE.txt.
   fonts:
     - family: Roboto

@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart' show immutable;
 
+import 'dart_literal.dart';
+
 /// A font by the family and style names inside its file, such as `Inter` and `Black`; an app can list its
 /// fonts as an enum implementing this.
 abstract interface class FontName {
@@ -31,8 +33,5 @@ final class _FontName implements FontName {
   int get hashCode => Object.hash(family, style);
 
   @override
-  String toString() => 'FontName($family, $style)';
+  String toString() => dartConstructor('FontName', positional: <Object?>[family, style]);
 }
-
-/// Whether [a] and [b] name the same font, whatever types they are.
-bool sameFont(FontName a, FontName b) => a.family == b.family && a.style == b.style;
